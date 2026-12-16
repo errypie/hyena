@@ -1,18 +1,13 @@
-"""
-Built-in Multi-Role Reverse Proxy for Hyena (pure Python: Starlette/FastAPI + httpx + uvicorn).
+"""Built-in reverse proxy for Hyena.
 
-Implements the exact corporate localhost-rewrite workflow (`rewrite.txt`) directly inside Hyena
-WITHOUT requiring `mitmproxy` installation, browser proxy settings, CA certificates, or Playwright:
-  - http://127.0.0.1:8081 -> proxies to https://<target> and records traffic & cookies as `admin`
-  - http://127.0.0.1:8082 -> proxies to https://<target> and records traffic & cookies as `user`
-  - http://127.0.0.1:8083 -> proxies to https://<target> and records traffic & cookies as `user_b` (IDOR)
-
-Just open http://localhost:8081 in your normal already-running corporate browser!
+The selected upstream origin is fixed for the lifetime of the listeners.
+A response must never redirect another role or send a session to a new host.
 """
 import asyncio
 import re
 import ssl
-from typing import Any, Dict, List, Optional
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -23,6 +18,8 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from .collector import LiveTrafficCollector
+from .proxy_redirects import BlockedRedirect, http_origin, local_location, local_refresh, meta_refreshes
+from .redirect_notice import www_notice
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -46,6 +43,15 @@ STRIP_RESPONSE_HEADERS = {
 }
 
 
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+BLOCK_REASONS = {
+    "host": "Сайт отправил браузер на другой хост.",
+    "port": "Сайт указал другой порт.",
+    "scheme": "Сайт изменил протокол HTTP/HTTPS.",
+    "invalid": "Адрес перехода некорректен или неоднозначен.",
+}
+
+
 class BuiltinReverseProxyManager:
     """Manages per-role local HTTP reverse-proxy listeners feeding LiveTrafficCollector."""
 
@@ -55,6 +61,7 @@ class BuiltinReverseProxyManager:
         self.target_origin: str = ""
         self.target_host: str = ""
         self.target_scheme: str = "https"
+        self.recent_redirects: Deque[Dict[str, Any]] = deque(maxlen=8)
         self.role_ports: Dict[str, int] = {}
         self._servers: List[uvicorn.Server] = []
         self._tasks: List[asyncio.Task] = []
@@ -69,16 +76,22 @@ class BuiltinReverseProxyManager:
         return {
             "running": self.running,
             "target_origin": self.target_origin,
+            "recent_redirects": list(self.recent_redirects),
             "role_ports": dict(self.role_ports),
             "links": links,
         }
 
-    def _to_local(self, text: str, local_port: int) -> str:
+    def _proxy_origin_for(self, request: Request, local_port: int) -> str:
+        host_hdr = request.headers.get("host", "").lower()
+        if host_hdr in (f"localhost:{local_port}", f"127.0.0.1:{local_port}"):
+            return f"http://{host_hdr}"
+        return f"http://localhost:{local_port}"
+
+    def _to_local(self, text: str, local: str) -> str:
         if not self.target_host:
             return text
-        local = f"http://localhost:{local_port}"
         text = re.sub(rf"https?://{re.escape(self.target_host)}(:\d+)?", local, text, flags=re.I)
-        text = text.replace(f"//{self.target_host}", f"//localhost:{local_port}")
+        text = text.replace(f"//{self.target_host}", local.removeprefix("http:"))
         return text
 
     def _to_upstream(self, text: str) -> str:
@@ -90,13 +103,25 @@ class BuiltinReverseProxyManager:
             text = text.replace(f"//localhost:{port}", f"//{self.target_host}")
         return text
 
+    def _note_navigation(self, role: str, status: int, source: str, reason: str = "") -> None:
+        # Never retain paths, query strings, fragments or raw header values in status.
+        self.recent_redirects.append({
+            "role": role, "status_code": status, "source": source, "blocked_reason": reason,
+        })
+
     def _build_role_app(self, role_name: str, local_port: int) -> Starlette:
         async def proxy_handler(request: Request) -> Response:
             if not self._client:
                 return PlainTextResponse("Reverse proxy shutting down", status_code=503)
 
+            proxy_origin = self._proxy_origin_for(request, local_port)
             path = request.url.path or "/"
             query = request.url.query
+            if path.startswith("/__hyena_ext/"):
+                return PlainTextResponse(
+                    "Hyena не отправляет запросы за пределы выбранного стенда.",
+                    status_code=403, headers={"Cache-Control": "no-store"},
+                )
             upstream_url = f"{self.target_origin}{path}" + (f"?{query}" if query else "")
 
             # Build upstream request headers (rewrite Origin/Referer -> upstream, Host -> target)
@@ -161,10 +186,54 @@ class BuiltinReverseProxyManager:
                 ]
             )
 
+            # Only browser redirects can change navigation. For example, a 201
+            # Location describes a resource and must not change the proxy target.
+            code = upstream_resp.status_code
+            overrides = {}
+            source = ""
+            try:
+                if code in REDIRECT_STATUSES and "location" in upstream_resp.headers:
+                    source = "Location"
+                    locations = upstream_resp.headers.get_list("location")
+                    if len(locations) != 1:
+                        raise BlockedRedirect("invalid")
+                    overrides["location"] = local_location(locations[0], self.target_origin, proxy_origin)
+                if "refresh" in upstream_resp.headers:
+                    source = "Refresh"
+                    refreshes = upstream_resp.headers.get_list("refresh")
+                    if len(refreshes) != 1:
+                        raise BlockedRedirect("invalid")
+                    overrides["refresh"] = local_refresh(refreshes[0], self.target_origin, proxy_origin)
+                if "html" in resp_ct.lower() and "location" not in overrides:
+                    for directive in meta_refreshes(resp_text_original):
+                        source = "meta refresh"
+                        local_refresh(directive, self.target_origin, proxy_origin)
+            except BlockedRedirect as exc:
+                reason = BLOCK_REASONS[str(exc)]
+                # Only a top-level page can offer a manual choice. Never turn
+                # an API response or a form submission into a clickable link.
+                dest = request.headers.get("sec-fetch-dest")
+                document = dest == "document" or (dest is None and "text/html" in request.headers.get("accept", ""))
+                if str(exc) == "host" and source == "Location" and request.method == "GET" and document:
+                    notice = www_notice(self.target_origin, locations[0], code)
+                    if notice is not None:
+                        self._note_navigation(role_name, code, source, "Изменился префикс www. Переход остановлен.")
+                        return notice
+                self._note_navigation(role_name, code, source, reason)
+                return PlainTextResponse(
+                    f"Hyena остановила переход (HTTP {code}, {source}). {reason} "
+                    "Проверьте основной адрес стенда. Прокси не меняет его автоматически.",
+                    status_code=502, headers={"Cache-Control": "no-store"},
+                )
+            if source:
+                self._note_navigation(role_name, code, source)
+            elif request.headers.get("sec-fetch-dest") == "document":
+                self._note_navigation(role_name, code, "document")
+
             # 2) Rewrite response body & headers for localhost browser session
             out_body = raw_resp_bytes
             if resp_text_original and any(t in resp_ct.lower() for t in ("html", "javascript", "json", "css")):
-                rewritten = self._to_local(resp_text_original, local_port)
+                rewritten = self._to_local(resp_text_original, proxy_origin)
                 out_body = rewritten.encode("utf-8")
 
             resp_headers: List[tuple] = []
@@ -172,8 +241,8 @@ class BuiltinReverseProxyManager:
                 klow = k.lower()
                 if klow in HOP_BY_HOP_HEADERS or klow in STRIP_RESPONSE_HEADERS:
                     continue
-                if klow == "location":
-                    resp_headers.append((k, self._to_local(v, local_port)))
+                if klow in overrides:
+                    resp_headers.append((k, overrides[klow]))
                 elif klow == "set-cookie":
                     c = re.sub(r";\s*domain=[^;]*", "", v, flags=re.I)
                     c = re.sub(r";\s*secure\b", "", c, flags=re.I)
@@ -212,8 +281,8 @@ class BuiltinReverseProxyManager:
             await self._stop_unlocked()
 
             parsed = urlparse(target_url.strip())
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError("Invalid target_url")
+            http_origin(target_url.strip())
+            self.recent_redirects.clear()
 
             self.target_scheme = parsed.scheme
             self.target_host = parsed.netloc

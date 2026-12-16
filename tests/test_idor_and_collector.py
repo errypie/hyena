@@ -113,8 +113,8 @@ class CollectorAndIdorTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(trust_env=False) as hc:
                 r = await hc.get("http://127.0.0.1:18081/portal", headers={"Cookie": "sid=ADMIN_SENT"})
                 self.assertEqual(r.status_code, 200)
-                # Upstream link rewritten to localhost:18081!
-                self.assertIn("http://localhost:18081/api/v1/orders/501", r.text)
+                # Changing 127.0.0.1 to localhost would change the browser origin.
+                self.assertEqual(r.json()["api_link"], "http://127.0.0.1:18081/api/v1/orders/501")
                 # Set-Cookie stripped of Domain and Secure!
                 sc = r.headers.get("set-cookie", "")
                 self.assertNotIn("Domain=", sc)

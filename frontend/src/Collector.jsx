@@ -2,6 +2,39 @@ import React, { useEffect, useState } from 'react';
 import { Empty, Icon, when } from './ui';
 import { readJson } from './requests';
 
+function ProxyNavigation({ events }) {
+  const recent = (events || []).filter(event => event?.source);
+  if (!recent.length) return null;
+  const last = recent[recent.length - 1];
+  return (
+    <div>
+      <h3>Переходы через прокси</h3>
+      <ol style={{ paddingLeft: 22 }}>
+        {recent.map(({ role, status_code, source, blocked_reason }, index) => (
+          <li key={index} className={blocked_reason ? 'warn' : 'muted'}>
+            <span className="mono">{role} · HTTP {status_code}</span>
+            {source === 'document'
+              ? ' · Ответ на запрос страницы без HTTP-перехода'
+              : ` · ${source} · ${blocked_reason || 'В пределах стенда'}`}
+          </li>
+        ))}
+      </ol>
+      {last.blocked_reason && (
+        <p className="meta" role="status">
+          Переход остановлен. Сверьте протокол, имя хоста и порт с основным адресом стенда.
+          Прокси не переносит сессию на другой адрес.
+        </p>
+      )}
+      {last.source === 'document' && last.status_code === 200 && (
+        <p className="meta">
+          Если адрес изменился после загрузки страницы, проверьте инициатор перехода в Network.
+          Переход мог запустить скрипт страницы.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function Collector({ onStarted }) {
   const [status, setStatus] = useState(null);
   const [proxyStatus, setProxyStatus] = useState(null);
@@ -165,7 +198,7 @@ export function Collector({ onStarted }) {
     <header className="page-head">
       <div>
         <h1>Сбор трафика</h1>
-        <p>Работайте в своём обычном браузере без настройки прокси, сертификатов и DLP-блокировок</p>
+        <p>Просматривайте события и переходы на тестовом стенде.</p>
       </div>
       {status?.unique_endpoints > 0 && (
         <button className="btn primary" disabled={starting} onClick={handleStartFromBuffer}>
@@ -191,8 +224,8 @@ export function Collector({ onStarted }) {
           </button>
         </div>
         <p className="meta">
-          Никакой отдельный браузер или <code>mitmproxy</code> не запускается (политики ноутбука ничего не закроют).
-          Hyena сама поднимает порты по логике вашего <code>rewrite.txt</code> — просто откройте ссылки ниже в своём обычном рабочем браузере (разные роли — в инкогнито/разных вкладках):
+          Укажите основной адрес стенда с протоколом и портом. Встроенный прокси останавливает
+          HTTP-переходы, если меняется хост, протокол или порт.
         </p>
 
         <div className="form-grid">
@@ -226,6 +259,8 @@ export function Collector({ onStarted }) {
             </a>
           </div>
         )}
+
+        {proxyStatus?.running && <ProxyNavigation events={proxyStatus.recent_redirects} />}
 
         <details>
           <summary>Альтернативы: внешний mitmdump или отдельное окно Playwright-браузера</summary>
