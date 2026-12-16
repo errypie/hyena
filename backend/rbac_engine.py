@@ -625,6 +625,10 @@ async def run_scan_pipeline(
                 storage.save_role_response(scan_id, ep["id"], resp)
                 ep_resps[r.name] = resp
             replayed_map[ep["id"]] = ep_resps
+            # Save preliminary heuristic assessment IMMEDIATELY so the UI shows live codes, bodies & verdicts
+            # during replay (45%->70%) instead of blank/RESULT_INCOMPLETE until Phase 4!
+            prelim_assessment, _ = evaluate_deterministic(ep, roles_desc, ep_resps)
+            storage.save_assessment(scan_id, ep["id"], prelim_assessment)
 
         batch_size = max(4, config.replay.concurrency)
         for i in range(0, len(all_endpoints), batch_size):

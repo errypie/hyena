@@ -63,40 +63,43 @@ class RoleConfig(BaseModel):
 
     def raw_cookie_header(self) -> str:
         """
-        Return the exact Cookie header value verbatim (without leading 'Cookie:') so httpx
-        never re-encodes, reorders, or mutates complex corporate SSO/Dynatrace cookies.
+        Return the exact Cookie header value verbatim (without leading 'Cookie:') sanitized
+        for HTTP header transport (no CR/LF/TAB/NBSP) so httpx never throws LocalProtocolError.
         """
         if not self.cookies:
             return ""
         if isinstance(self.cookies, dict):
-            return "; ".join(f"{str(k).strip()}={str(v).strip()}" for k, v in self.cookies.items() if str(k).strip())
-        raw = " ".join(self.cookies.strip().splitlines()).strip()
-        if raw.lower().startswith("cookie:"):
-            raw = raw.split(":", 1)[1].strip()
-        return raw
+            raw = "; ".join(f"{str(k).strip()}={str(v).strip()}" for k, v in self.cookies.items() if str(k).strip())
+        else:
+            raw = " ".join(self.cookies.replace("\u00a0", " ").replace("\t", " ").strip().splitlines()).strip()
+            if raw.lower().startswith("cookie:"):
+                raw = raw.split(":", 1)[1].strip()
+        # Strip control chars (< 0x20) and ensure latin-1 encodable for HTTP headers
+        cleaned = "".join(ch for ch in raw if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+        return cleaned.encode("latin-1", errors="ignore").decode("latin-1").strip()
 
 
 class CrawlConfig(BaseModel):
     enabled: bool = True
-    max_pages_per_role: int = 80
-    max_depth: int = 4
+    max_pages_per_role: int = 50
+    max_depth: int = 3
     parse_js_bundles: bool = True
     parse_js_chunks: bool = True
-    max_js_files: int = 60
+    max_js_files: int = 40
     discover_openapi: bool = True
     # Извлекать реальные ID и вложенные ссылки из JSON-ответов API (цепочечный обход как в браузере)
     chain_api_responses: bool = True
     use_playwright_spa: bool = False
-    playwright_max_pages: int = 30
+    playwright_max_pages: int = 20
     playwright_click_navigation: bool = True
-    playwright_max_clicks_per_page: int = 24
+    playwright_max_clicks_per_page: int = 12
     browser_executable_path: Optional[str] = None
 
 
 class FuzzingConfig(BaseModel):
     enabled: bool = True
     use_llm_wordlist: bool = True
-    llm_wordlist_size: int = 100
+    llm_wordlist_size: int = 80
     custom_wordlist_path: Optional[str] = None
     recursive_depth: int = 2
     use_ffuf_if_available: bool = True
@@ -118,9 +121,9 @@ class ReplayConfig(BaseModel):
             "reset-db",
         ]
     )
-    requests_per_second: float = 15.0
-    concurrency: int = 8
-    timeout_seconds: float = 15.0
+    requests_per_second: float = 30.0
+    concurrency: int = 12
+    timeout_seconds: float = 12.0
 
 
 class LLMConfig(BaseModel):

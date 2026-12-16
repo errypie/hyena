@@ -127,7 +127,7 @@ def load_custom_wordlist(path: Optional[str]) -> List[str]:
     return words
 
 
-def derive_prefix_expansions(paths: List[str], max_prefixes: int = 25) -> List[str]:
+def derive_prefix_expansions(paths: List[str], max_prefixes: int = 10) -> List[str]:
     """Generate smart sibling/child paths from discovered API prefixes."""
     prefixes: Set[str] = set()
     for path in paths:
@@ -340,7 +340,7 @@ async def run_directory_fuzzer(
         if not prev_found:
             break
         new_paths = [str(item["normalized_path"]) for item in prev_found]
-        next_candidates = _dedup_candidates(derive_prefix_expansions(new_paths, max_prefixes=15))
+        next_candidates = _dedup_candidates(derive_prefix_expansions(new_paths, max_prefixes=6))
         if not next_candidates:
             break
         found_next = await _probe_batch(next_candidates, f"Раунд {depth} (рекурсия)")

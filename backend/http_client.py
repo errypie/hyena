@@ -95,9 +95,14 @@ class RoleHttpClientPool:
         }
         has_cookie_hdr = False
         for k, v in role.headers.items():
-            if k.lower() == "cookie":
+            clean_k = "".join(ch for ch in str(k).strip() if 32 < ord(ch) < 127)
+            clean_v = "".join(ch for ch in str(v).replace("\u00a0", " ").strip() if ord(ch) >= 32 and ord(ch) != 127)
+            clean_v = clean_v.encode("latin-1", errors="ignore").decode("latin-1").strip()
+            if not clean_k:
+                continue
+            if clean_k.lower() == "cookie":
                 has_cookie_hdr = True
-            headers[k] = v
+            headers[clean_k] = clean_v
 
         raw_cookie = role.raw_cookie_header()
         if raw_cookie and not has_cookie_hdr:

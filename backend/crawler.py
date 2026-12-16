@@ -162,65 +162,74 @@ async def discover_from_crawl(
                 _add("GET", full, "seed", role.name)
 
         while queue and len(visited_pages) < config.crawl.max_pages_per_role:
-            url, depth = queue.popleft()
-            if url in visited_pages or depth > config.crawl.max_depth:
-                continue
-            visited_pages.add(url)
-
-            resp = await pool.request(role.name, "GET", url, max_preview_chars=180000)
-            status = resp.get("status_code")
-            if not status:
-                continue
-
-            _add("GET", url, "crawl", role.name)
-
-            loc = resp.get("redirect_location")
-            if loc:
-                redir_url = clean_sample_url(url, loc)
-                if redir_url and pool.is_in_scope(redir_url) and redir_url not in visited_pages:
-                    queue.append((redir_url, depth + 1))
-
-            ctype = (resp.get("content_type") or "").lower()
-            text = resp.get("full_text") or ""
-            if "html" not in ctype:
-                continue
-
-            soup = BeautifulSoup(text, "html.parser")
-
-            for a in soup.find_all("a", href=True):
-                target = clean_sample_url(url, a["href"])
-                if not target or not pool.is_in_scope(target):
+            batch_items: List[Tuple[str, int]] = []
+            while queue and len(batch_items) < 8 and (len(visited_pages) + len(batch_items)) < config.crawl.max_pages_per_role:
+                url, depth = queue.popleft()
+                if url in visited_pages or depth > config.crawl.max_depth:
                     continue
-                if is_static_asset(urlparse(target).path):
+                visited_pages.add(url)
+                batch_items.append((url, depth))
+
+            if not batch_items:
+                break
+
+            resps = await asyncio.gather(
+                *[pool.request(role.name, "GET", u, max_preview_chars=180000) for u, _ in batch_items]
+            )
+
+            for (url, depth), resp in zip(batch_items, resps):
+                status = resp.get("status_code")
+                if not status:
                     continue
-                _add("GET", target, "crawl", role.name)
-                if target not in visited_pages and depth + 1 <= config.crawl.max_depth:
-                    queue.append((target, depth + 1))
 
-            for form in soup.find_all("form"):
-                action = form.get("action") or url
-                method = (form.get("method") or "GET").upper()
-                target = clean_sample_url(url, action)
-                if target and pool.is_in_scope(target):
-                    _add(method, target, "form", role.name, ["form"])
+                _add("GET", url, "crawl", role.name)
 
-            if config.crawl.parse_js_bundles:
-                # Modulepreload / prefetch links (Vite/Webpack lazy chunks!)
-                for link in soup.find_all("link", href=True):
-                    href = link.get("href") or ""
-                    if is_js_file(href):
-                        _enqueue_js(clean_sample_url(url, href), role.name)
+                loc = resp.get("redirect_location")
+                if loc:
+                    redir_url = clean_sample_url(url, loc)
+                    if redir_url and pool.is_in_scope(redir_url) and redir_url not in visited_pages:
+                        queue.append((redir_url, depth + 1))
 
-                for script in soup.find_all("script"):
-                    src = script.get("src")
-                    if src:
-                        _enqueue_js(clean_sample_url(url, src), role.name)
-                    elif script.string:
-                        for rpath in extract_routes_from_js(script.string):
-                            js_hints.add(rpath)
-                            probe = clean_sample_url(base_url, concretize_template_path(rpath))
-                            if probe:
-                                _add("GET", probe, "js-inline", role.name, ["js-extracted"])
+                ctype = (resp.get("content_type") or "").lower()
+                text = resp.get("full_text") or ""
+                if "html" not in ctype:
+                    continue
+
+                soup = BeautifulSoup(text, "html.parser")
+
+                for a in soup.find_all("a", href=True):
+                    target = clean_sample_url(url, a["href"])
+                    if not target or not pool.is_in_scope(target):
+                        continue
+                    if is_static_asset(urlparse(target).path):
+                        continue
+                    _add("GET", target, "crawl", role.name)
+                    if target not in visited_pages and depth + 1 <= config.crawl.max_depth:
+                        queue.append((target, depth + 1))
+
+                for form in soup.find_all("form"):
+                    action = form.get("action") or url
+                    method = (form.get("method") or "GET").upper()
+                    target = clean_sample_url(url, action)
+                    if target and pool.is_in_scope(target):
+                        _add(method, target, "form", role.name, ["form"])
+
+                if config.crawl.parse_js_bundles:
+                    for link in soup.find_all("link", href=True):
+                        href = link.get("href") or ""
+                        if is_js_file(href):
+                            _enqueue_js(clean_sample_url(url, href), role.name)
+
+                    for script in soup.find_all("script"):
+                        src = script.get("src")
+                        if src:
+                            _enqueue_js(clean_sample_url(url, src), role.name)
+                        elif script.string:
+                            for rpath in extract_routes_from_js(script.string):
+                                js_hints.add(rpath)
+                                probe = clean_sample_url(base_url, concretize_template_path(rpath))
+                                if probe:
+                                    _add("GET", probe, "js-inline", role.name, ["js-extracted"])
 
     # 5. Optional Node.js Playwright interactive SPA crawler (menus/tabs/rows + XHR/Fetch + runtime chunks)
     if config.crawl.use_playwright_spa:
@@ -240,34 +249,43 @@ async def discover_from_crawl(
         for chained_url in spa_data.get("chainedApiUrls", []):
             _add("GET", chained_url, "spa-chained", highest_role, ["api", "chained-id"])
 
-    # 6. Process JS queue recursively (analyzes main bundles + lazy Webpack/Vite chunks!)
+    # 6. Process JS queue concurrently in batches (analyzes main bundles + lazy Webpack/Vite chunks!)
     if config.crawl.parse_js_bundles and js_queue:
         js_routes_count = 0
         while js_queue and len(js_visited) < config.crawl.max_js_files:
-            js_url, role_name = js_queue.popleft()
-            if js_url in js_visited:
-                continue
-            js_visited.add(js_url)
+            js_batch: List[Tuple[str, str]] = []
+            while js_queue and len(js_batch) < 8 and (len(js_visited) + len(js_batch)) < config.crawl.max_js_files:
+                js_url, role_name = js_queue.popleft()
+                if js_url in js_visited:
+                    continue
+                js_visited.add(js_url)
+                js_batch.append((js_url, role_name))
 
-            js_resp = await pool.request(role_name, "GET", js_url, max_preview_chars=500000)
-            if js_resp.get("status_code") != 200:
-                continue
-            js_body = js_resp.get("full_text") or ""
-            if not js_body:
-                continue
+            if not js_batch:
+                break
 
-            routes = extract_routes_from_js(js_body)
-            js_routes_count += len(routes)
-            src_tag = "js-chunk" if len(js_visited) > 3 else "js"
-            for rpath in routes:
-                js_hints.add(rpath)
-                probe = clean_sample_url(base_url, concretize_template_path(rpath))
-                if probe:
-                    _add("GET", probe, src_tag, role_name, ["js-extracted"])
+            js_resps = await asyncio.gather(
+                *[pool.request(rname, "GET", jurl, max_preview_chars=500000) for jurl, rname in js_batch]
+            )
+            for (js_url, role_name), js_resp in zip(js_batch, js_resps):
+                if js_resp.get("status_code") != 200:
+                    continue
+                js_body = js_resp.get("full_text") or ""
+                if not js_body:
+                    continue
 
-            if config.crawl.parse_js_chunks and len(js_visited) < config.crawl.max_js_files:
-                for chunk_ref in extract_js_chunk_refs(js_body, js_url, base_url):
-                    _enqueue_js(chunk_ref, role_name)
+                routes = extract_routes_from_js(js_body)
+                js_routes_count += len(routes)
+                src_tag = "js-chunk" if len(js_visited) > 3 else "js"
+                for rpath in routes:
+                    js_hints.add(rpath)
+                    probe = clean_sample_url(base_url, concretize_template_path(rpath))
+                    if probe:
+                        _add("GET", probe, src_tag, role_name, ["js-extracted"])
+
+                if config.crawl.parse_js_chunks and len(js_visited) < config.crawl.max_js_files:
+                    for chunk_ref in extract_js_chunk_refs(js_body, js_url, base_url):
+                        _enqueue_js(chunk_ref, role_name)
 
         log(
             f"[JS-Analyzer] Разобрано {len(js_visited)} JS-файлов/чанков, "
@@ -421,6 +439,7 @@ async def _run_playwright_spa_crawler(
         f"[Playwright] Запуск интерактивного SPA-краулера "
         f"(max_pages={config.crawl.playwright_max_pages}, click_nav={config.crawl.playwright_click_navigation})..."
     )
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "node",
@@ -431,7 +450,7 @@ async def _run_playwright_spa_crawler(
         )
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(json.dumps(payload).encode("utf-8")),
-            timeout=240.0,
+            timeout=150.0,
         )
         if proc.returncode != 0:
             err_msg = stderr.decode("utf-8", errors="replace").strip()[:400]
@@ -449,6 +468,13 @@ async def _run_playwright_spa_crawler(
             f"{len(data.get('chainedApiUrls', []))} вложенных URL из JSON"
         )
         return data
+    except asyncio.TimeoutError:
+        if proc and proc.returncode is None:
+            proc.kill()
+        log("[Playwright] Превышен лимит времени SPA-краулера (150с), продолжаем со статическими маршрутами")
+        return {"apiRequests": [], "jsChunkUrls": []}
     except Exception as exc:
+        if proc and proc.returncode is None:
+            proc.kill()
         log(f"[Playwright] Не удалось запустить SPA-краулер: {exc}")
         return {"apiRequests": [], "jsChunkUrls": []}

@@ -94,7 +94,7 @@ export default function App() {
     llmBaseUrl: 'http://127.0.0.1:8765/proxy/v1',
     llmApiKey: 'local',
     allowMutating: false,
-    rps: 15,
+    rps: 30,
   });
 
   // Uploaded HAR files per role (roleName -> { filename, rawJson, summary })
@@ -202,7 +202,8 @@ export default function App() {
   }, [rows]);
 
   const filteredRows = useMemo(() => {
-    return rows.filter((r) => {
+    const running = isActive(scan);
+    const list = rows.filter((r) => {
       const v = r.result_code ? '' : r.assessment?.verdict || '';
       if (filterMode === 'anomalies' && !['VULNERABLE_BFLA', 'VULNERABLE_UNAUTH', 'POTENTIAL_IDOR'].includes(v)) {
         return false;
@@ -223,7 +224,16 @@ export default function App() {
       }
       return true;
     });
-  }, [rows, filterMode, searchText]);
+    if (running) {
+      // Show already-checked rows with responses at the top while scan is still in progress!
+      return [...list].sort((a, b) => {
+        const aReady = Object.keys(a.responses || {}).length > 0 ? 1 : 0;
+        const bReady = Object.keys(b.responses || {}).length > 0 ? 1 : 0;
+        return bReady - aReady;
+      });
+    }
+    return list;
+  }, [rows, filterMode, searchText, scan]);
 
   const selectedRow = useMemo(
     () => rows.find((r) => r.id === selectedRowId) || null,
@@ -493,7 +503,7 @@ export default function App() {
         : <Matrix key={scan.id} onRefresh={() => setMatrixRevision(n => n + 1)} scan={scan} stats={stats} roles={roles} filteredRows={filteredRows}
             filterMode={filterMode} setFilterMode={setFilterMode} searchText={searchText} setSearchText={setSearchText}
             onSelect={setSelectedRowId} onNew={openNew} />}
-      {selectedRow && <RowDetails key={selectedRow.id} row={selectedRow} roles={roles} onClose={() => setSelectedRowId(null)}
+      {selectedRow && <RowDetails key={selectedRow.id} row={selectedRow} roles={roles} active={isActive(scan)} onClose={() => setSelectedRowId(null)}
         decisionNote={decisionNote} setDecisionNote={setDecisionNote} handleSaveDecision={handleSaveDecision}
         copiedKey={copiedKey} copyCurl={copyCurl} />}
       {showNewModal && <ScanDialog tab={modalTab} onTab={setModalTab} onClose={() => setShowNewModal(false)}

@@ -268,13 +268,15 @@ async function main() {
         visited.add(nextUrl);
 
         try {
-          await page.goto(nextUrl, { waitUntil: 'networkidle', timeout: 15000 });
-          await page.waitForTimeout(450);
+          // Use domcontentloaded instead of networkidle: corporate SPAs with Dynatrace/RUM/WebSockets
+          // keep connections open forever and cause networkidle to stall for the full 15s timeout!
+          await page.goto(nextUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+          await page.waitForTimeout(650);
 
           // Scroll once to trigger lazy-loaded tables/widgets
           try {
             await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-            await page.waitForTimeout(300);
+            await page.waitForTimeout(250);
           } catch {
             // ignore
           }
@@ -319,21 +321,16 @@ async function main() {
                 clickedLabels.add(clickKey);
 
                 const beforeUrl = page.url();
-                await el.click({ timeout: 2500 });
+                await el.click({ timeout: 1800 });
                 clicksDone++;
-                await page.waitForTimeout(400);
-                try {
-                  await page.waitForLoadState('networkidle', { timeout: 3000 });
-                } catch {
-                  // ignore long-polling timeout
-                }
+                await page.waitForTimeout(450);
 
                 const afterUrl = page.url();
                 if (afterUrl !== beforeUrl) {
                   enqueueUrl(afterUrl);
                   try {
-                    await page.goto(nextUrl, { waitUntil: 'networkidle', timeout: 10000 });
-                    await page.waitForTimeout(250);
+                    await page.goto(nextUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
+                    await page.waitForTimeout(350);
                   } catch {
                     break;
                   }
@@ -343,24 +340,25 @@ async function main() {
               }
             }
 
-            // Also click up to 2 sample table rows / cards to uncover detail-page APIs
+            // Click up to 2 sample table rows / cards to uncover detail-page APIs
             const rowHandles = await page.$$('tbody tr, [role="row"] a, .card a');
             let rowClicks = 0;
-            for (const rowEl of rowHandles.slice(0, 4)) {
+            for (const rowEl of rowHandles.slice(0, 3)) {
               if (rowClicks >= 2) break;
               try {
                 if (!(await rowEl.isVisible())) continue;
                 const txt = ((await rowEl.innerText()) || '').trim();
                 if (SKIP_ACTION_RE.test(txt)) continue;
                 const beforeUrl = page.url();
-                await rowEl.click({ timeout: 2000 });
+                await rowEl.click({ timeout: 1800 });
                 rowClicks++;
                 await page.waitForTimeout(450);
                 const afterUrl = page.url();
                 if (afterUrl !== beforeUrl) {
                   enqueueUrl(afterUrl);
                   try {
-                    await page.goto(nextUrl, { waitUntil: 'networkidle', timeout: 10000 });
+                    await page.goto(nextUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
+                    await page.waitForTimeout(300);
                   } catch {
                     break;
                   }

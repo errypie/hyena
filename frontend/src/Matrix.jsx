@@ -63,8 +63,8 @@ function Method({ method }) {
   return <span className={'method mono ' + tone}>{method}</span>;
 }
 
-function ResponseCode({ response }) {
-  if (!response) return <span className="muted">—</span>;
+function ResponseCode({ response, active }) {
+  if (!response) return <span className="muted">{active ? 'В очереди…' : '—'}</span>;
   const { status_code: code, effective_status: eff, error } = response;
   const hasOverride = eff && code && eff !== code;
   return <span className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
@@ -73,7 +73,8 @@ function ResponseCode({ response }) {
   </span>;
 }
 
-function Verdict({ assessment, incomplete }) {
+function Verdict({ assessment, incomplete, active, hasResponses }) {
+  if (active && !hasResponses) return <span className="pill pill-muted">Ожидает проверки…</span>;
   if (incomplete) return <span className="pill pill-warn">Недостаточно данных</span>;
   const vm = VERDICT_META[assessment?.verdict] || { label: assessment?.verdict || 'Нет оценки', cls: 'pill-muted' };
   return <>
@@ -85,8 +86,9 @@ function Verdict({ assessment, incomplete }) {
   </>;
 }
 
-function MatrixRow({ row, roles, onSelect }) {
+function MatrixRow({ row, roles, active, onSelect }) {
   const decision = HUMAN_META[row.human_decision?.decision];
+  const hasResponses = Object.keys(row.responses || {}).length > 0;
   return <tr onClick={() => onSelect(row.id)}>
     <td className="route">
       <button onClick={e => { e.stopPropagation(); onSelect(row.id); }} aria-haspopup="dialog">
@@ -98,11 +100,11 @@ function MatrixRow({ row, roles, onSelect }) {
       const response = row.responses?.[r.name];
       return <td key={r.name} className="role">
         <span className="mobile-label">{r.name} ({r.privilege_level})</span>
-        <ResponseCode response={response} />
+        <ResponseCode response={response} active={active} />
         {response && !response.error && <span className="meta">{response.body_size} Б</span>}
       </td>;
     })}
-    <td><span className="mobile-label">Оценка</span><Verdict assessment={row.assessment} incomplete={row.result_code} /></td>
+    <td><span className="mobile-label">Оценка</span><Verdict assessment={row.assessment} incomplete={row.result_code} active={active} hasResponses={hasResponses} /></td>
     <td><span className="mobile-label">Решение</span>
       {decision ? <span className={'pill ' + decision.cls}>{decision.label}</span> : <span className="muted">Не разобрано</span>}
     </td>
@@ -181,7 +183,7 @@ export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode
           {roles.map(r => <th key={r.name}>{r.name} <span>({r.privilege_level})</span></th>)}
           <th>Оценка</th><th>Решение</th><th aria-hidden="true" />
         </tr></thead>
-        <tbody>{filteredRows.map(row => <MatrixRow key={row.id} row={row} roles={roles} onSelect={onSelect} />)}</tbody>
+        <tbody>{filteredRows.map(row => <MatrixRow key={row.id} row={row} roles={roles} active={isActive(scan)} onSelect={onSelect} />)}</tbody>
       </table>
     </div> : stats.total ? <Empty icon="search" title="По этим условиям ничего не найдено">
       <button className="btn" onClick={() => { setFilterMode('all'); setSearchText(''); }}>Сбросить фильтры</button>
@@ -195,17 +197,17 @@ function formatHeadersBlock(headers) {
   return Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\n');
 }
 
-function RoleTranscriptCard({ role, rr, row, copiedKey, copyCurl }) {
+function RoleTranscriptCard({ role, rr, row, active, copiedKey, copyCurl }) {
   const [view, setView] = useState('both'); // 'both' | 'request' | 'response'
   const reqHeadersText = formatHeadersBlock(rr?.request_headers);
   const respHeadersText = formatHeadersBlock(rr?.headers);
   return <article className="card detail-block">
     <div className="split">
       <strong>{role.name} <span className="muted">({role.privilege_level})</span></strong>
-      <ResponseCode response={rr} />
+      <ResponseCode response={rr} active={active} />
     </div>
     {rr?.effective_meaning && <p className="meta">Оценка ответа: <strong>{rr.effective_meaning}</strong></p>}
-    {!rr ? <p className="muted">Ответ для этой роли не сохранён.</p>
+    {!rr ? <p className="muted">{active ? 'Маршрут в очереди на реплей ролей — запрос и ответ появятся автоматически.' : 'Ответ для этой роли не сохранён.'}</p>
       : <>
         <div className="segments" style={{ marginTop: 4 }} role="group" aria-label={'Режим просмотра ' + role.name}>
           {[['both', 'Запрос + Ответ'], ['request', 'Запрос'], ['response', 'Ответ']].map(([id, label]) => (
@@ -246,7 +248,7 @@ function RoleTranscriptCard({ role, rr, row, copiedKey, copyCurl }) {
   </article>;
 }
 
-export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote, handleSaveDecision, copiedKey, copyCurl }) {
+export function RowDetails({ row, roles, active, onClose, decisionNote, setDecisionNote, handleSaveDecision, copiedKey, copyCurl }) {
   const a = row.assessment;
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -293,6 +295,7 @@ export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote,
               role={role}
               rr={row.responses?.[role.name]}
               row={row}
+              active={active}
               copiedKey={copiedKey}
               copyCurl={copyCurl}
             />
