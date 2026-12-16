@@ -32,6 +32,8 @@ function findSystemBrowserPaths() {
     );
   } else {
     candidates.push(
+      '/usr/bin/sberbrowser-browser-stable',
+      '/usr/bin/sberbrowser-browser',
       '/usr/bin/google-chrome',
       '/usr/bin/google-chrome-stable',
       '/usr/bin/chromium',
@@ -45,20 +47,24 @@ function findSystemBrowserPaths() {
 }
 
 async function launchBrowserWithFallback(customPath) {
+  const baseOpts = {
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  };
   const attempts = [];
   const envPath = customPath || process.env.HYENA_BROWSER_PATH || process.env.CHROME_PATH;
   if (envPath) {
-    attempts.push({ label: `custom:${envPath}`, opts: { headless: true, executablePath: envPath } });
+    attempts.push({ label: `custom:${envPath}`, opts: { ...baseOpts, executablePath: envPath } });
   }
-  // 1) Try Playwright channels (uses already-installed system Chrome / Edge without downloading Chromium!)
-  attempts.push({ label: 'channel:chrome', opts: { headless: true, channel: 'chrome' } });
-  attempts.push({ label: 'channel:msedge', opts: { headless: true, channel: 'msedge' } });
-  // 2) Try explicit system browser paths (Chrome / Edge / Chromium / Yandex)
+  // 1) Explicit system browser paths first (SberBrowser / Chrome / Chromium / Edge / Yandex)
   for (const exe of findSystemBrowserPaths()) {
-    attempts.push({ label: `system:${exe}`, opts: { headless: true, executablePath: exe } });
+    attempts.push({ label: `system:${exe}`, opts: { ...baseOpts, executablePath: exe } });
   }
+  // 2) Playwright channels (Chrome / Edge)
+  attempts.push({ label: 'channel:chrome', opts: { ...baseOpts, channel: 'chrome' } });
+  attempts.push({ label: 'channel:msedge', opts: { ...baseOpts, channel: 'msedge' } });
   // 3) Fallback to Playwright's bundled Chromium (if downloaded)
-  attempts.push({ label: 'bundled:chromium', opts: { headless: true } });
+  attempts.push({ label: 'bundled:chromium', opts: { ...baseOpts } });
 
   const errors = [];
   for (const a of attempts) {
