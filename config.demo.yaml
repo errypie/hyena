@@ -1,0 +1,73 @@
+# Демо-конфиг для проверки Hyena на локальном стенде demo_target.py
+# Если на localhost:8765 уже запущен gigacode-serve, Hyena автоматически подключит LLM!
+# Если gigacode-serve выключен — мягко отработает в эвристическом режиме.
+
+target:
+  name: "Demo Staging App (Local)"
+  base_url: "http://127.0.0.1:8899"
+  allowed_hosts:
+    - "127.0.0.1"
+    - "localhost"
+  seed_paths:
+    - "/"
+    - "/admin"
+    - "/dashboard"
+
+tls:
+  verify_ssl: false
+
+roles:
+  - name: "admin"
+    privilege_level: 100
+    description: "Администратор стенда"
+    cookies:
+      session: "admin-secret-session-token"
+    headers: {}
+
+  - name: "user"
+    privilege_level: 10
+    description: "Обычный пользователь"
+    cookies:
+      session: "regular-user-session-token"
+    headers: {}
+
+  - name: "unauth"
+    privilege_level: 0
+    description: "Гость без авторизации"
+    cookies: {}
+    headers: {}
+
+crawl:
+  enabled: true
+  max_pages_per_role: 30
+  max_depth: 3
+  parse_js_bundles: true
+  discover_openapi: true
+  use_playwright_spa: false
+
+fuzzing:
+  enabled: true
+  use_llm_wordlist: true
+  llm_wordlist_size: 40
+  probe_405_methods: true
+
+replay:
+  allow_mutating_methods: false
+  blocked_path_keywords:
+    - "logout"
+  requests_per_second: 30
+  concurrency: 10
+  timeout_seconds: 10.0
+
+llm:
+  enabled: true
+  base_url: "http://127.0.0.1:8765/proxy/v1"
+  api_key: "local"
+  fast_model: "auto"
+  reasoning_model: "auto"
+  fallback_to_gigacode_v1: true
+  max_body_chars_for_llm: 3000
+  enable_adversarial_validator: true
+  min_alert_confidence: 0.75
+  timeout_seconds: 120.0
+  verify_ssl: false

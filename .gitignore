@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime data & local secrets/configs
+data/
+*.db
+*.db-shm
+*.db-wal
+certs/
+config.local.yaml
+config.staging.yaml
+.env
+
+# Node dependencies (keep frontend/dist committed so UI works offline right after clone)
+frontend/node_modules/
+crawler-node/node_modules/
+
+# OS
+.DS_Store
