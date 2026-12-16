@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional
 
 from .diagnostics import ACTIVE, MESSAGES, STATUS_CODES, read_field, report_row_state, scan_record, warning
 from .report_privacy import (
-    report_command, report_error, report_headers, report_log, report_text, report_url, role_metadata,
+    report_command, report_error, report_headers, report_log, report_request_headers,
+    report_text, report_url, role_metadata,
 )
 
 
@@ -95,6 +96,8 @@ class Storage:
                     role_name TEXT NOT NULL,
                     privilege_level INTEGER NOT NULL,
                     status_code INTEGER,
+                    effective_status INTEGER,
+                    effective_meaning TEXT,
                     content_type TEXT,
                     body_size INTEGER DEFAULT 0,
                     body_hash TEXT,
@@ -102,6 +105,10 @@ class Storage:
                     json_schema_summary TEXT,
                     redirect_location TEXT,
                     headers_json TEXT DEFAULT '{}',
+                    request_method TEXT,
+                    request_url TEXT,
+                    request_headers_json TEXT DEFAULT '{}',
+                    request_body TEXT,
                     elapsed_ms INTEGER DEFAULT 0,
                     error TEXT,
                     curl_command TEXT,
@@ -120,6 +127,8 @@ class Storage:
                     expected_min_role TEXT,
                     affected_roles_json TEXT NOT NULL DEFAULT '[]',
                     deterministic_flags_json TEXT NOT NULL DEFAULT '[]',
+                    role_evaluations_json TEXT NOT NULL DEFAULT '{}',
+                    user_hint TEXT DEFAULT '',
                     llm_explanation TEXT,
                     llm_evidence TEXT,
                     validator_status TEXT,
@@ -148,12 +157,32 @@ class Storage:
                 conn.execute("ALTER TABLE scans ADD COLUMN owner_pid INTEGER")
             conn.execute("CREATE INDEX IF NOT EXISTS scan_log_history ON scan_logs(scan_id, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS scan_history ON scans(created_at DESC, id DESC)")
-            # Safe migration for existing databases created before sample_body support
+            # Safe migration for existing databases created before sample_body / per-role request / effective_status support
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(endpoints)").fetchall()}
             if "sample_body" not in cols:
                 conn.execute("ALTER TABLE endpoints ADD COLUMN sample_body TEXT")
             if "sample_content_type" not in cols:
                 conn.execute("ALTER TABLE endpoints ADD COLUMN sample_content_type TEXT")
+
+            rr_cols = {row["name"] for row in conn.execute("PRAGMA table_info(role_responses)").fetchall()}
+            for col_name, col_def in (
+                ("effective_status", "INTEGER"),
+                ("effective_meaning", "TEXT"),
+                ("request_method", "TEXT"),
+                ("request_url", "TEXT"),
+                ("request_headers_json", "TEXT DEFAULT '{}'"),
+                ("request_body", "TEXT"),
+            ):
+                if col_name not in rr_cols:
+                    conn.execute(f"ALTER TABLE role_responses ADD COLUMN {col_name} {col_def}")
+
+            a_cols = {row["name"] for row in conn.execute("PRAGMA table_info(assessments)").fetchall()}
+            for col_name, col_def in (
+                ("role_evaluations_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("user_hint", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in a_cols:
+                    conn.execute(f"ALTER TABLE assessments ADD COLUMN {col_name} {col_def}")
 
     # ---------------- Scans & Logs ----------------
 
@@ -368,11 +397,16 @@ class Storage:
                 """
                 INSERT INTO role_responses (
                     scan_id, endpoint_id, role_name, privilege_level, status_code,
+                    effective_status, effective_meaning,
                     content_type, body_size, body_hash, body_preview, json_schema_summary,
-                    redirect_location, headers_json, elapsed_ms, error, curl_command
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    redirect_location, headers_json,
+                    request_method, request_url, request_headers_json, request_body,
+                    elapsed_ms, error, curl_command
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(endpoint_id, role_name) DO UPDATE SET
                     status_code=excluded.status_code,
+                    effective_status=COALESCE(excluded.effective_status, role_responses.effective_status),
+                    effective_meaning=COALESCE(excluded.effective_meaning, role_responses.effective_meaning),
                     content_type=excluded.content_type,
                     body_size=excluded.body_size,
                     body_hash=excluded.body_hash,
@@ -380,6 +414,10 @@ class Storage:
                     json_schema_summary=excluded.json_schema_summary,
                     redirect_location=excluded.redirect_location,
                     headers_json=excluded.headers_json,
+                    request_method=excluded.request_method,
+                    request_url=excluded.request_url,
+                    request_headers_json=excluded.request_headers_json,
+                    request_body=excluded.request_body,
                     elapsed_ms=excluded.elapsed_ms,
                     error=excluded.error,
                     curl_command=excluded.curl_command
@@ -390,6 +428,8 @@ class Storage:
                     resp["role_name"],
                     resp["privilege_level"],
                     resp.get("status_code"),
+                    resp.get("effective_status"),
+                    report_text(resp.get("effective_meaning")),
                     resp.get("content_type"),
                     resp.get("body_size", 0),
                     resp.get("body_hash"),
@@ -397,10 +437,23 @@ class Storage:
                     resp.get("json_schema_summary"),
                     report_url(resp.get("redirect_location")),
                     json.dumps(report_headers(resp.get("headers") or {}), ensure_ascii=False),
+                    resp.get("request_method"),
+                    report_url(resp.get("request_url")),
+                    json.dumps(report_request_headers(resp.get("request_headers") or {}), ensure_ascii=False),
+                    report_text(resp.get("request_body")),
                     resp.get("elapsed_ms", 0),
                     report_error(resp.get("error")),
                     report_command(resp.get("curl_command")),
                 ),
+            )
+
+    def update_role_effective_status(
+        self, endpoint_id: int, role_name: str, effective_status: Optional[int], effective_meaning: Optional[str]
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE role_responses SET effective_status = ?, effective_meaning = ? WHERE endpoint_id = ? AND role_name = ?",
+                (effective_status, report_text(effective_meaning), endpoint_id, role_name),
             )
 
     def save_assessment(self, scan_id: str, endpoint_id: int, assessment: Dict[str, Any]) -> None:
@@ -409,9 +462,9 @@ class Storage:
                 """
                 INSERT INTO assessments (
                     scan_id, endpoint_id, verdict, severity, confidence, expected_min_role,
-                    affected_roles_json, deterministic_flags_json, llm_explanation, llm_evidence,
-                    validator_status, validator_notes, analyzed_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    affected_roles_json, deterministic_flags_json, role_evaluations_json, user_hint,
+                    llm_explanation, llm_evidence, validator_status, validator_notes, analyzed_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(endpoint_id) DO UPDATE SET
                     verdict=excluded.verdict,
                     severity=excluded.severity,
@@ -419,6 +472,8 @@ class Storage:
                     expected_min_role=excluded.expected_min_role,
                     affected_roles_json=excluded.affected_roles_json,
                     deterministic_flags_json=excluded.deterministic_flags_json,
+                    role_evaluations_json=excluded.role_evaluations_json,
+                    user_hint=excluded.user_hint,
                     llm_explanation=excluded.llm_explanation,
                     llm_evidence=excluded.llm_evidence,
                     validator_status=excluded.validator_status,
@@ -435,10 +490,12 @@ class Storage:
                     assessment.get("expected_min_role"),
                     json.dumps(assessment.get("affected_roles", []), ensure_ascii=False),
                     json.dumps(assessment.get("deterministic_flags", []), ensure_ascii=False),
-                    assessment.get("llm_explanation", ""),
-                    assessment.get("llm_evidence", ""),
+                    json.dumps(assessment.get("role_evaluations") or {}, ensure_ascii=False),
+                    report_text(assessment.get("user_hint") or ""),
+                    report_text(assessment.get("llm_explanation") or ""),
+                    report_text(assessment.get("llm_evidence") or ""),
                     assessment.get("validator_status"),
-                    assessment.get("validator_notes"),
+                    report_text(assessment.get("validator_notes")),
                     assessment.get("analyzed_by", "heuristic"),
                     _utc_now(),
                 ),
@@ -504,6 +561,9 @@ class Storage:
             # Apply the same policy to rows saved by older versions.
             item["headers"] = report_headers(read_field(item, "headers"))
             if not summary_only:
+                item["request_headers"] = report_request_headers(read_field(item, "request_headers"))
+                item["request_url"] = report_url(item.get("request_url"))
+                item["request_body"] = report_text(item.get("request_body"))
                 item["curl_command"] = report_command(item["curl_command"])
                 item["redirect_location"] = report_url(item["redirect_location"])
                 item["body_preview"] = report_text(item["body_preview"])
@@ -525,6 +585,8 @@ class Storage:
             item = dict(a)
             item["affected_roles"] = read_field(item, "affected_roles")
             item["deterministic_flags"] = read_field(item, "deterministic_flags")
+            if not summary_only:
+                item["role_evaluations"] = read_field(item, "role_evaluations")
             assess_by_ep[item["endpoint_id"]] = item
 
         dec_by_key = {

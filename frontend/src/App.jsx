@@ -83,10 +83,14 @@ export default function App() {
     userHeaders: '',
     includeUnauth: true,
     usePlaywrightSpa: false,
+    chainApiResponses: true,
     parseJsChunks: true,
     fuzzingEnabled: true,
     recursiveDepth: 2,
     llmEnabled: true,
+    llmProvider: 'auto',
+    qwenServeUrl: 'http://127.0.0.1:4170',
+    alwaysAnalyze: true,
     llmBaseUrl: 'http://127.0.0.1:8765/proxy/v1',
     llmApiKey: 'local',
     allowMutating: false,
@@ -191,8 +195,8 @@ export default function App() {
       if (r.result_code) { incomplete++; continue; }
       const v = r.assessment?.verdict;
       if (v === 'VULNERABLE_BFLA' || v === 'VULNERABLE_UNAUTH' || v === 'POTENTIAL_IDOR') anomalies++;
-      else if (v === 'SUSPICIOUS_REVIEW') review++;
-      else if (v === 'OK_PROTECTED' || v === 'OK_PUBLIC') safe++;
+      else if (v === 'SUSPICIOUS_REVIEW' || v === 'SESSION_EXPIRED') review++;
+      else if (v === 'OK_PROTECTED' || v === 'OK_PUBLIC' || v === 'OK_NOT_FOUND') safe++;
     }
     return { total: rows.length, anomalies, review, safe, triaged, incomplete };
   }, [rows]);
@@ -203,10 +207,10 @@ export default function App() {
       if (filterMode === 'anomalies' && !['VULNERABLE_BFLA', 'VULNERABLE_UNAUTH', 'POTENTIAL_IDOR'].includes(v)) {
         return false;
       }
-      if (filterMode === 'review' && v !== 'SUSPICIOUS_REVIEW') {
+      if (filterMode === 'review' && !['SUSPICIOUS_REVIEW', 'SESSION_EXPIRED'].includes(v)) {
         return false;
       }
-      if (filterMode === 'ok' && !['OK_PROTECTED', 'OK_PUBLIC'].includes(v)) {
+      if (filterMode === 'ok' && !['OK_PROTECTED', 'OK_PUBLIC', 'OK_NOT_FOUND'].includes(v)) {
         return false;
       }
       if (filterMode === 'untriaged' && r.human_decision) {
@@ -364,10 +368,11 @@ export default function App() {
         parse_js_chunks: formState.parseJsChunks,
         max_js_files: 60,
         discover_openapi: true,
+        chain_api_responses: formState.chainApiResponses,
         use_playwright_spa: formState.usePlaywrightSpa,
         playwright_max_pages: 30,
         playwright_click_navigation: true,
-        playwright_max_clicks_per_page: 18,
+        playwright_max_clicks_per_page: 24,
       },
       fuzzing: {
         enabled: formState.fuzzingEnabled,
@@ -379,18 +384,22 @@ export default function App() {
       },
       replay: {
         allow_mutating_methods: formState.allowMutating,
-        blocked_path_keywords: ['logout', 'signout', 'delete-account', 'reset-db'],
+        blocked_path_keywords: ['logout', 'signout', 'logoff', 'log-out', 'sign-out', 'kill-session', 'revoke-session', 'delete-account', 'reset-db'],
         requests_per_second: Number(formState.rps) || 15,
         concurrency: 8,
         timeout_seconds: 15.0,
       },
       llm: {
         enabled: formState.llmEnabled,
+        provider: formState.llmProvider || 'auto',
+        qwen_serve_url: formState.qwenServeUrl.trim() || 'http://127.0.0.1:4170',
         base_url: formState.llmBaseUrl.trim() || 'http://127.0.0.1:8765/proxy/v1',
         api_key: formState.llmApiKey.trim() || 'local',
         fast_model: 'auto',
         reasoning_model: 'auto',
         fallback_to_gigacode_v1: true,
+        always_analyze: formState.alwaysAnalyze,
+        llm_concurrency: 4,
         max_body_chars_for_llm: 3500,
         enable_adversarial_validator: true,
         min_alert_confidence: 0.75,

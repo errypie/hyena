@@ -88,6 +88,42 @@ def report_headers(headers: Dict[str, str]) -> Dict[str, str]:
     return result
 
 
+def mask_cookie_header(raw_cookie: str) -> str:
+    """Preserve cookie names for debugging while masking every secret cookie value."""
+    if not raw_cookie:
+        return ""
+    cleaned = raw_cookie.strip()
+    if cleaned.lower().startswith("cookie:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    parts = []
+    for chunk in cleaned.split(";"):
+        chunk = chunk.strip()
+        if "=" in chunk:
+            cname = chunk.split("=", 1)[0].strip()
+            if cname:
+                parts.append(f"{cname}={MASK}")
+    return "; ".join(parts) if parts else MASK
+
+
+def report_request_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    """Sanitize outbound per-role request headers: keep header & cookie names, mask secret values."""
+    result: Dict[str, str] = {}
+    for key, value in headers.items():
+        name = key.lower().strip()
+        val_str = str(value)
+        if name == "cookie":
+            result[key] = mask_cookie_header(val_str)
+        elif _SECRET_NAME.search(re.sub("[^a-z0-9]", "", name)):
+            if name == "authorization" and " " in val_str.strip():
+                scheme = val_str.strip().split(" ", 1)[0]
+                result[key] = f"{scheme} {MASK}"
+            else:
+                result[key] = MASK
+        else:
+            result[key] = report_text(val_str) or ""
+    return result
+
+
 def report_log(message: str, level: str) -> str:
     """Do not publish exception strings or stderr from old or new task logs."""
     if message.startswith("[HAR] Не удалось"):

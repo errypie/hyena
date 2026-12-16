@@ -89,16 +89,19 @@ replay:
 
 llm:
   enabled: true
-  # Прямой OpenAI-прокси gigacode-serve (быстрее, с автообновлением JWT).
-  # Если /proxy/v1 не включён, Hyena сама переключится на http://127.0.0.1:8765/v1 (model="gigacode").
+  # Приоритет: "auto" (сначала Qwen Serve :4170 -> затем GigaCode :8765/proxy/v1 -> :8765/v1)
+  # Можно указать явно: "qwen_serve" или "gigacode"
+  provider: "auto"
+  qwen_serve_url: "http://127.0.0.1:4170"
+  qwen_serve_token: null
   base_url: "http://127.0.0.1:8765/proxy/v1"
-  # Если gigacode-serve запущен с --token, укажите этот токен здесь
   api_key: "local"
-  # "auto" — автоматический выбор из GET /proxy/v1/models (Qwen для fast_model, DeepSeek для reasoning_model)
-  # Либо укажите конкретные имена моделей из GET http://127.0.0.1:8765/proxy/v1/models
   fast_model: "auto"
   reasoning_model: "auto"
   fallback_to_gigacode_v1: true
+  # Всегда оценивать каждый ответ через LLM (присваивает реальный код 404/401/403, даёт подсказку)
+  always_analyze: true
+  llm_concurrency: 4
   max_body_chars_for_llm: 3500
   enable_adversarial_validator: true
   min_alert_confidence: 0.75

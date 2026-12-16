@@ -17,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .diagnostics import MESSAGES
 from .config import AppConfig, LLMConfig, load_config_from_yaml_str
 from .har_importer import parse_har_data
-from .llm_agents import LLMAgentSuite
+from .llm_agents import LLMAgentSuite, probe_all_llm_services
 from .rbac_engine import run_scan_pipeline
 from .storage import Storage
 
@@ -151,17 +151,15 @@ async def health():
 
 @app.get("/api/llm/probe")
 async def probe_llm(
+    qwen_url: str = Query("http://127.0.0.1:4170"),
     base_url: str = Query("http://127.0.0.1:8765/proxy/v1"),
     api_key: str = Query("local"),
 ) -> Dict[str, Any]:
     try:
-        suite = LLMAgentSuite(LLMConfig(enabled=True, base_url=base_url, api_key=api_key))
-        try:
-            result = await suite.initialize()
-            if result.get("ready") and result.get("models"):
-                return result
-        finally:
-            await suite.close()
+        result = await probe_all_llm_services(qwen_url=qwen_url, gigacode_url=base_url, api_key=api_key)
+        if result.get("ready") and result.get("models"):
+            return result
+        return {**result, "ready": False, "code": "SERVICE_UNAVAILABLE", "detail": MESSAGES["SERVICE_UNAVAILABLE"]}
     except Exception:
         pass
     return {"ready": False, "code": "SERVICE_UNAVAILABLE", "detail": MESSAGES["SERVICE_UNAVAILABLE"]}

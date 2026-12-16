@@ -41,9 +41,7 @@ class RoleConfig(BaseModel):
     headers: Dict[str, str] = Field(default_factory=dict)
     client_cert_path: Optional[str] = None
     client_key_path: Optional[str] = None
-    # Опционально: путь к локальному .har файлу из Chrome DevTools для этой роли
     har_path: Optional[str] = None
-    # Автоматически подтянуть Cookie/Authorization из har_path, если cookies/headers пустые
     extract_auth_from_har: bool = True
 
     def normalized_cookies(self) -> Dict[str, str]:
@@ -63,22 +61,35 @@ class RoleConfig(BaseModel):
                     parsed[k.strip()] = v.strip()
         return parsed
 
+    def raw_cookie_header(self) -> str:
+        """
+        Return the exact Cookie header value verbatim (without leading 'Cookie:') so httpx
+        never re-encodes, reorders, or mutates complex corporate SSO/Dynatrace cookies.
+        """
+        if not self.cookies:
+            return ""
+        if isinstance(self.cookies, dict):
+            return "; ".join(f"{str(k).strip()}={str(v).strip()}" for k, v in self.cookies.items() if str(k).strip())
+        raw = " ".join(self.cookies.strip().splitlines()).strip()
+        if raw.lower().startswith("cookie:"):
+            raw = raw.split(":", 1)[1].strip()
+        return raw
+
 
 class CrawlConfig(BaseModel):
     enabled: bool = True
     max_pages_per_role: int = 80
     max_depth: int = 4
     parse_js_bundles: bool = True
-    # Рекурсивно находить и парсить Webpack/Vite lazy-чанки (.js)
     parse_js_chunks: bool = True
     max_js_files: int = 60
     discover_openapi: bool = True
-    # Node.js Playwright SPA-краулер (кликает меню/вкладки и перехватывает XHR/Fetch + JS-чанки)
+    # Извлекать реальные ID и вложенные ссылки из JSON-ответов API (цепочечный обход как в браузере)
+    chain_api_responses: bool = True
     use_playwright_spa: bool = False
     playwright_max_pages: int = 30
     playwright_click_navigation: bool = True
-    playwright_max_clicks_per_page: int = 18
-    # Путь к системному Chrome/Edge/Yandex (если пусто — автопоиск системного браузера без скачивания Chromium!)
+    playwright_max_clicks_per_page: int = 24
     browser_executable_path: Optional[str] = None
 
 
@@ -87,9 +98,7 @@ class FuzzingConfig(BaseModel):
     use_llm_wordlist: bool = True
     llm_wordlist_size: int = 100
     custom_wordlist_path: Optional[str] = None
-    # Рекурсивный дофаззинг: найденные в 1-м раунде префиксы фаззятся на 2-м уровне
     recursive_depth: int = 2
-    # Если установлен бинарник ffuf в PATH, использовать его для ускорения больших словарей
     use_ffuf_if_available: bool = True
     probe_405_methods: bool = True
 
@@ -97,7 +106,17 @@ class FuzzingConfig(BaseModel):
 class ReplayConfig(BaseModel):
     allow_mutating_methods: bool = False
     blocked_path_keywords: List[str] = Field(
-        default_factory=lambda: ["logout", "signout", "delete-account", "reset-db"]
+        default_factory=lambda: [
+            "logout",
+            "signout",
+            "logoff",
+            "log-out",
+            "sign-out",
+            "kill-session",
+            "revoke-session",
+            "delete-account",
+            "reset-db",
+        ]
     )
     requests_per_second: float = 15.0
     concurrency: int = 8
@@ -106,11 +125,19 @@ class ReplayConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     enabled: bool = True
+    # "auto" (приоритет: Qwen Serve :4170 -> GigaCode Proxy :8765/proxy/v1 -> GigaCode :8765/v1)
+    # или явно: "qwen_serve" | "gigacode"
+    provider: str = "auto"
+    qwen_serve_url: str = "http://127.0.0.1:4170"
+    qwen_serve_token: Optional[str] = None
     base_url: str = "http://127.0.0.1:8765/proxy/v1"
     api_key: str = "local"
     fast_model: str = "auto"
     reasoning_model: str = "auto"
     fallback_to_gigacode_v1: bool = True
+    # Всегда оценивать каждый эндпоинт через LLM (присваивает реальный код ответа, отсекает 200-как-404)
+    always_analyze: bool = True
+    llm_concurrency: int = 4
     max_body_chars_for_llm: int = 3500
     enable_adversarial_validator: bool = True
     min_alert_confidence: float = 0.75

@@ -23,12 +23,24 @@ function Brand() {
 
 function Connection({ status, probe, database }) {
   const [open, setOpen] = useState(false);
+  const qwen = status?.services?.qwen_serve;
+  const giga = status?.services?.gigacode;
+  const activeName = status?.active_provider === 'qwen_serve'
+    ? 'Qwen Serve'
+    : status?.active_provider === 'gigacode'
+    ? 'GigaCode'
+    : 'LLM-сервисы';
+  const activeAddr = status?.active_provider === 'qwen_serve'
+    ? 'localhost:4170'
+    : status?.active_provider === 'gigacode'
+    ? 'localhost:8765'
+    : ':4170 / :8765';
   const label = !status ? 'Проверка…' : status.ready ? 'Подключён' : 'Недоступен';
   const dot = <i className={'dot ' + (!status ? 'muted' : status.ready ? 'ok' : 'danger')} />;
   return <>
-    <button className="connection" onClick={() => setOpen(true)} aria-label={'GigaCode. ' + label}>
-      <span><span className="inline">{dot}GigaCode</span>
-        <span className="meta">{label} · localhost:8765</span>
+    <button className="connection" onClick={() => setOpen(true)} aria-label={activeName + '. ' + label}>
+      <span><span className="inline">{dot}{activeName}</span>
+        <span className="meta">{label} · {activeAddr}</span>
       </span>
       <Icon name="right" size={16} />
     </button>
@@ -37,13 +49,28 @@ function Connection({ status, probe, database }) {
         <div className="split"><strong>SQLite</strong>
           <span className={database === false ? 'danger' : 'muted'}>{database === null ? 'Проверка…' : database ? 'Доступна' : 'Нет связи'}</span>
         </div>
-        <div className="split"><strong>GigaCode</strong><span className="inline">{dot}{label}</span></div>
-        <p className="mono muted">127.0.0.1:8765</p>
+        <div className="split">
+          <strong>Qwen Serve (приоритет)</strong>
+          <span className="inline">
+            <i className={'dot ' + (!status ? 'muted' : qwen?.ready ? 'ok' : 'danger')} />
+            {!status ? 'Проверка…' : qwen?.ready ? 'Подключён' : 'Недоступен'}
+          </span>
+        </div>
+        <p className="mono muted">127.0.0.1:4170</p>
+        <div className="split">
+          <strong>GigaCode (резерв)</strong>
+          <span className="inline">
+            <i className={'dot ' + (!status ? 'muted' : giga?.ready ? 'ok' : 'danger')} />
+            {!status ? 'Проверка…' : giga?.ready ? 'Подключён' : 'Недоступен'}
+          </span>
+        </div>
+        <p className="mono muted">{giga?.url || '127.0.0.1:8765/proxy/v1'}</p>
         {status?.ready && <dl className="pair-list">
+          <dt>Активный сервис</dt><dd>{activeName}</dd>
           <dt>Быстрая модель</dt><dd>{status.fast_model || '—'}</dd>
           <dt>Модель анализа</dt><dd>{status.reasoning_model || '—'}</dd>
         </dl>}
-        {status && !status.ready && <p className="muted">Список моделей недоступен. Состояние хранилища проверяется отдельно.</p>}
+        {status && !status.ready && <p className="muted">Ни Qwen Serve (:4170), ни GigaCode (:8765) не отвечают. Скан сможет работать только по правилам.</p>}
         <button className="btn" onClick={probe} disabled={!status}><Icon name="refresh" size={17} />Проверить снова</button>
       </div>
     </Dialog>}

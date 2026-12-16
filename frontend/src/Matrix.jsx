@@ -8,8 +8,10 @@ const VERDICT_META = {
   VULNERABLE_UNAUTH: { label: 'Доступ без входа', cls: 'pill-danger' },
   POTENTIAL_IDOR: { label: 'Возможный IDOR', cls: 'pill-danger' },
   SUSPICIOUS_REVIEW: { label: 'Требует проверки', cls: 'pill-warn' },
+  SESSION_EXPIRED: { label: 'Сессия не принята · 401', cls: 'pill-warn' },
   OK_PROTECTED: { label: 'Защищено', cls: 'pill-ok' },
   OK_PUBLIC: { label: 'Публичный доступ', cls: 'pill-info' },
+  OK_NOT_FOUND: { label: 'Не найдено · 404', cls: 'pill-muted' },
 };
 
 const HUMAN_META = {
@@ -63,8 +65,12 @@ function Method({ method }) {
 
 function ResponseCode({ response }) {
   if (!response) return <span className="muted">—</span>;
-  const { status_code: code, error } = response;
-  return <span className={'mono http ' + statusPillClass(code, error)}>{error || !code ? 'Нет ответа' : 'HTTP ' + code}</span>;
+  const { status_code: code, effective_status: eff, error } = response;
+  const hasOverride = eff && code && eff !== code;
+  return <span className="inline" style={{ flexWrap: 'wrap', gap: 4 }}>
+    <span className={'mono http ' + statusPillClass(code, error)}>{error || !code ? 'Нет ответа' : 'HTTP ' + code}</span>
+    {hasOverride && <span className={'mono http ' + statusPillClass(eff, false)} title="Реальный код по оценке анализа">AI→{eff}</span>}
+  </span>;
 }
 
 function Verdict({ assessment, incomplete }) {
@@ -184,6 +190,62 @@ export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode
   </>;
 }
 
+function formatHeadersBlock(headers) {
+  if (!headers || typeof headers !== 'object') return '';
+  return Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function RoleTranscriptCard({ role, rr, row, copiedKey, copyCurl }) {
+  const [view, setView] = useState('both'); // 'both' | 'request' | 'response'
+  const reqHeadersText = formatHeadersBlock(rr?.request_headers);
+  const respHeadersText = formatHeadersBlock(rr?.headers);
+  return <article className="card detail-block">
+    <div className="split">
+      <strong>{role.name} <span className="muted">({role.privilege_level})</span></strong>
+      <ResponseCode response={rr} />
+    </div>
+    {rr?.effective_meaning && <p className="meta">Оценка ответа: <strong>{rr.effective_meaning}</strong></p>}
+    {!rr ? <p className="muted">Ответ для этой роли не сохранён.</p>
+      : <>
+        <div className="segments" style={{ marginTop: 4 }} role="group" aria-label={'Режим просмотра ' + role.name}>
+          {[['both', 'Запрос + Ответ'], ['request', 'Запрос'], ['response', 'Ответ']].map(([id, label]) => (
+            <button key={id} aria-pressed={view === id} onClick={() => setView(id)}>{label}</button>
+          ))}
+        </div>
+
+        {(view === 'both' || view === 'request') && <div className="stack" style={{ gap: 6 }}>
+          <p className="meta"><strong>Запрос ({role.name})</strong></p>
+          <pre>{[
+            `${rr.request_method || row.method} ${rr.request_url || row.sample_url || row.normalized_path}`,
+            reqHeadersText,
+            rr.request_body ? '\n' + rr.request_body : '',
+          ].filter(Boolean).join('\n')}</pre>
+        </div>}
+
+        {(view === 'both' || view === 'response') && <div className="stack" style={{ gap: 6 }}>
+          <p className="meta"><strong>Ответ ({role.name})</strong> · {[
+            rr.content_type,
+            Number.isFinite(rr.body_size) && rr.body_size + ' Б',
+            Number.isFinite(rr.elapsed_ms) && rr.elapsed_ms + ' мс',
+          ].filter(Boolean).join(' · ')}</p>
+          {rr.error ? <pre className="danger">{rr.error}</pre> : <>
+            {(rr.status_code === 401 || rr.effective_status === 401) && role.privilege_level > 0 && (
+              <p className="warn">Сервер отклонил сессию роли «{role.name}» (401 / форма входа). Проверьте или обновите Cookie этой роли.</p>
+            )}
+            {rr.redirect_location && <p className="muted">Location: {rr.redirect_location}</p>}
+            {rr.json_schema_summary && <p className="muted">Схема JSON · {rr.json_schema_summary}</p>}
+            {respHeadersText && <details><summary>Заголовки ответа</summary><pre>{respHeadersText}</pre></details>}
+            {rr.body_preview ? <pre>{rr.body_preview}</pre>
+              : <p className="muted">{rr.body_size === 0 ? 'Пустое тело ответа' : 'Фрагмент ответа недоступен'}</p>}
+          </>}
+        </div>}
+      </>}
+    {rr?.curl_command && <button className="btn small" onClick={() => copyCurl(role.name, rr.curl_command)}>
+      <Icon name="copy" size={16} />{copiedKey === role.name ? 'Скопировано' : 'Копировать curl'}
+    </button>}
+  </article>;
+}
+
 export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote, handleSaveDecision, copiedKey, copyCurl }) {
   const a = row.assessment;
   const [saving, setSaving] = useState(false);
@@ -205,57 +267,39 @@ export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote,
   return <Dialog title="Детали маршрута" onClose={onClose} variant="drawer">
     <div className="dialog-content stack">
       <section className="sample">
-        <h3>Общий пример запроса</h3>
         <div className="route-title"><Method method={row.method} /><strong className="mono">{row.sample_url || row.normalized_path}</strong></div>
-        <p className="meta">Для маршрута сохранён один пример. Точные запросы отдельных ролей не записаны.</p>
+        <p className="meta">Источник: {row.discovery_source} · Роли обнаружения: {(row.discovered_by_roles || []).join(', ') || '—'}</p>
         {row.sample_body && <details>
           <summary>Тело примера {row.sample_content_type && ' · ' + row.sample_content_type}</summary>
           <pre>{row.sample_body}</pre>
         </details>}
       </section>
+
+      {a && <section className={'card detail-block' + (row.result_code ? ' warn' : '')}>
+        <Verdict assessment={a} incomplete={row.result_code} />
+        {a.user_hint && <p><strong>Подсказка:</strong> {a.user_hint}</p>}
+        <p>{a.llm_explanation}</p>
+        {a.llm_evidence && <p className="muted">Основание — {a.llm_evidence}</p>}
+        {a.validator_notes && <p className="warn">Валидатор ({a.validator_status}) — {a.validator_notes}</p>}
+        {row.result_code && <p className="meta">Код полноты: {row.result_code}{row.warnings?.includes('DATA_CORRUPTED') ? ' · Часть данных повреждена.' : ''}</p>}
+      </section>}
+
       <section>
-        <h3>Ответы по ролям</h3>
-        <p className="muted">HTTP-статус присылает сервер. Даже при HTTP 200 в теле может быть сообщение «Страница не найдена».</p>
+        <h3>Запросы и ответы по ролям</h3>
         <div className="responses">
-          {roles.map(role => {
-            const rr = row.responses?.[role.name];
-            return <article key={role.name} className="card detail-block">
-              <div className="split">
-                <strong>{role.name} <span className="muted">({role.privilege_level})</span></strong>
-                <ResponseCode response={rr} />
-              </div>
-              {!rr ? <p className="muted">Ответ для этой роли не сохранён.</p>
-                : rr.error ? <pre className="danger">{rr.error}</pre>
-                : <>
-                  <p className="meta">{[
-                    rr.content_type,
-                    Number.isFinite(rr.body_size) && rr.body_size + ' Б',
-                    Number.isFinite(rr.elapsed_ms) && rr.elapsed_ms + ' мс',
-                  ].filter(Boolean).join(' · ')}</p>
-                  {rr.status_code === 401 && <p className="warn">Сервер не подтвердил аутентификацию. По этому ответу нельзя судить о правах роли или причине отказа во входе.</p>}
-                  {rr.redirect_location && <p className="muted">Location: {rr.redirect_location}</p>}
-                  {rr.json_schema_summary && <p className="muted">Схема JSON · {rr.json_schema_summary}</p>}
-                  {rr.body_preview ? <>
-                    <p className="meta">Сохранённый фрагмент ответа</p>
-                    <pre>{rr.body_preview}</pre>
-                  </> : <p className="muted">{rr.body_size === 0 ? 'Пустое тело ответа' : 'Фрагмент ответа недоступен'}</p>}
-                </>}
-              {rr?.curl_command && <button className="btn small" onClick={() => copyCurl(role.name, rr.curl_command)}>
-                <Icon name="copy" size={16} />{copiedKey === role.name ? 'Скопировано' : 'Копировать curl'}
-              </button>}
-            </article>;
-          })}
+          {roles.map(role => (
+            <RoleTranscriptCard
+              key={role.name}
+              role={role}
+              rr={row.responses?.[role.name]}
+              row={row}
+              copiedKey={copiedKey}
+              copyCurl={copyCurl}
+            />
+          ))}
         </div>
       </section>
-      {row.result_code ? <section className="card detail-block warn">
-        Недостаточно данных для достоверной оценки (RESULT_INCOMPLETE).
-        {row.warnings?.includes('DATA_CORRUPTED') && <p>Часть данных повреждена.</p>}
-      </section> : a && <section className="card detail-block">
-        <Verdict assessment={a} />
-        <p>{a.llm_explanation}</p>
-        {a.llm_evidence && <p className="muted">Основание оценки — {a.llm_evidence}</p>}
-        {a.validator_notes && <p className="warn">Валидатор ({a.validator_status}) — {a.validator_notes}</p>}
-      </section>}
+
       <section>
         <h3>Решение аналитика</h3>
         <input aria-label="Комментарий аналитика" placeholder="Комментарий к решению" value={decisionNote}

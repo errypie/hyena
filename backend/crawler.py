@@ -222,7 +222,7 @@ async def discover_from_crawl(
                             if probe:
                                 _add("GET", probe, "js-inline", role.name, ["js-extracted"])
 
-    # 5. Optional Node.js Playwright interactive SPA crawler (menus/tabs + XHR/Fetch + runtime chunks)
+    # 5. Optional Node.js Playwright interactive SPA crawler (menus/tabs/rows + XHR/Fetch + runtime chunks)
     if config.crawl.use_playwright_spa:
         spa_data = await _run_playwright_spa_crawler(config, log)
         for item in spa_data.get("apiRequests", []):
@@ -237,6 +237,8 @@ async def discover_from_crawl(
             )
         for chunk_url in spa_data.get("jsChunkUrls", []):
             _enqueue_js(chunk_url, highest_role)
+        for chained_url in spa_data.get("chainedApiUrls", []):
+            _add("GET", chained_url, "spa-chained", highest_role, ["api", "chained-id"])
 
     # 6. Process JS queue recursively (analyzes main bundles + lazy Webpack/Vite chunks!)
     if config.crawl.parse_js_bundles and js_queue:
@@ -272,7 +274,96 @@ async def discover_from_crawl(
             f"извлечено {js_routes_count} упоминаний маршрутов"
         )
 
+    # 7. Response-Driven Follow-Up API Chaining (extracts real IDs & nested URLs from JSON API responses!)
+    if config.crawl.chain_api_responses:
+        chained_found = await _discover_chained_apis(discovered, highest_role, base_url, pool, log)
+        for ch_url in chained_found:
+            _add("GET", ch_url, "api-chained", highest_role, ["api", "chained-id"])
+
     return discovered, js_hints
+
+
+async def _discover_chained_apis(
+    discovered: List[Dict[str, Any]],
+    role_name: str,
+    base_url: str,
+    pool: RoleHttpClientPool,
+    log: Callable[[str], None],
+) -> List[str]:
+    """
+    Mimic browser follow-up requests: inspect JSON responses of discovered GET API endpoints,
+    extract real entity IDs and embedded /api/... links, and generate concrete detail/sub-resource URLs.
+    """
+    api_urls: List[str] = []
+    seen_norm: Set[str] = set()
+    for ep in discovered:
+        if ep["method"] != "GET":
+            continue
+        norm = str(ep["normalized_path"])
+        if norm in seen_norm:
+            continue
+        if any(k in norm.lower() for k in ("/api", "/v1/", "/v2/", "/rest/", "/admin/")):
+            seen_norm.add(norm)
+            api_urls.append(str(ep["sample_url"]))
+
+    if not api_urls:
+        return []
+
+    id_keys = ("id", "uuid", "userId", "user_id", "orgId", "org_id", "projectId", "project_id", "orderId", "order_id")
+    sub_resources = ("settings", "roles", "permissions", "users", "audit", "logs", "details")
+    found_urls: Set[str] = set()
+
+    def _walk_json(obj: Any, base_path: str, origin: str, depth: int = 0) -> None:
+        if depth > 4 or len(found_urls) > 120:
+            return
+        if isinstance(obj, list):
+            for item in obj[:3]:
+                _walk_json(item, base_path, origin, depth + 1)
+            return
+        if isinstance(obj, dict):
+            extracted_ids: List[str] = []
+            for k, v in obj.items():
+                if isinstance(v, str):
+                    vs = v.strip()
+                    if vs.startswith(("/api/", "/v1/", "/v2/", "/admin/", "/internal/")) and " " not in vs and len(vs) < 140:
+                        found_urls.add(origin + vs)
+                    elif k in id_keys and 1 <= len(vs) <= 64 and all(c.isalnum() or c in "-_" for c in vs):
+                        extracted_ids.append(vs)
+                elif isinstance(v, int) and not isinstance(v, bool) and k in id_keys and v > 0:
+                    extracted_ids.append(str(v))
+                elif isinstance(v, (dict, list)):
+                    _walk_json(v, base_path, origin, depth + 1)
+
+            clean_base = base_path.rstrip("/")
+            if clean_base and not clean_base.split("/")[-1].isdigit():
+                for eid in extracted_ids[:2]:
+                    detail_url = f"{origin}{clean_base}/{eid}"
+                    found_urls.add(detail_url)
+                    for sub in sub_resources[:3]:
+                        found_urls.add(f"{detail_url}/{sub}")
+
+    # Probe up to 25 top API endpoints for real IDs & embedded links
+    async def _inspect(url: str) -> None:
+        resp = await pool.request(role_name, "GET", url, max_preview_chars=80000)
+        if resp.get("status_code") != 200:
+            return
+        ct = (resp.get("content_type") or "").lower()
+        body = resp.get("full_text") or ""
+        if "json" not in ct and not body.lstrip().startswith(("{", "[")):
+            return
+        try:
+            data = json.loads(body)
+            parsed = urlparse(url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            _walk_json(data, parsed.path, origin)
+        except Exception:
+            pass
+
+    await asyncio.gather(*[_inspect(u) for u in api_urls[:25]])
+    new_urls = [u for u in sorted(found_urls) if normalize_path(u) not in seen_norm and pool.is_in_scope(u)]
+    if new_urls:
+        log(f"[API-Chaining] Из JSON-ответов извлечено {len(new_urls)} вложенных/детальных эндпоинтов с реальными ID")
+    return new_urls[:80]
 
 
 def _extract_js_from_manifest(obj: Any, base_url: str) -> List[str]:
@@ -316,6 +407,7 @@ async def _run_playwright_spa_crawler(
             {
                 "name": r.name,
                 "cookies": r.normalized_cookies(),
+                "rawCookie": r.raw_cookie_header(),
                 "headers": r.headers,
                 "clientCertPath": r.client_cert_path or config.tls.client_cert_path,
                 "clientKeyPath": r.client_key_path or config.tls.client_key_path,
@@ -347,10 +439,14 @@ async def _run_playwright_spa_crawler(
             return {"apiRequests": [], "jsChunkUrls": []}
         data = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
         if isinstance(data, list):
-            data = {"apiRequests": data, "jsChunkUrls": []}
+            data = {"apiRequests": data, "jsChunkUrls": [], "chainedApiUrls": []}
+        browser_note = stderr.decode("utf-8", errors="replace").strip().splitlines()[:1]
+        if browser_note:
+            log(browser_note[0])
         log(
-            f"[Playwright] Перехвачено {len(data.get('apiRequests', []))} XHR/Fetch запросов "
-            f"и {len(data.get('jsChunkUrls', []))} runtime JS-чанков"
+            f"[Playwright] Перехвачено {len(data.get('apiRequests', []))} XHR/Fetch запросов, "
+            f"{len(data.get('jsChunkUrls', []))} runtime JS-чанков и "
+            f"{len(data.get('chainedApiUrls', []))} вложенных URL из JSON"
         )
         return data
     except Exception as exc:

@@ -12,10 +12,12 @@ function Attachment({ role, file, onUpload }) {
 }
 
 const options = [
-  ['usePlaywrightSpa', 'Playwright для SPA'],
-  ['parseJsChunks', 'Анализ JS-чанков'],
+  ['usePlaywrightSpa', 'Playwright для SPA (кликает меню, вкладки, строки)'],
+  ['chainApiResponses', 'Цепочечный обход API по ID из JSON-ответов'],
+  ['parseJsChunks', 'Анализ JS-чанков (Webpack/Vite)'],
   ['fuzzingEnabled', 'Рекурсивный фаззинг'],
-  ['llmEnabled', 'Оценка и проверка GigaCode'],
+  ['llmEnabled', 'Оценка нейросетью (Qwen :4170 / GigaCode :8765)'],
+  ['alwaysAnalyze', 'Всегда оценивать каждый ответ моделью (отсеивает 200→404)'],
   ['verifySsl', 'Проверять сертификат TLS'],
   ['allowMutating', 'Повторять POST/PUT из HAR (только на стенде)'],
 ];
@@ -66,7 +68,17 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
           </div>
         </section>
         <section>
-          <h3>Параметры</h3>
+          <h3>Нейросеть и параметры</h3>
+          <div className="form-grid" style={{ marginBottom: 10 }}>
+            <label className="field">Приоритет LLM-сервиса
+              <select value={formState.llmProvider} onChange={e => updateForm('llmProvider', e.target.value)}>
+                <option value="auto">Авто (сначала Qwen Serve :4170, затем GigaCode :8765)</option>
+                <option value="qwen_serve">Только Qwen Serve (127.0.0.1:4170)</option>
+                <option value="gigacode">Только GigaCode (127.0.0.1:8765)</option>
+              </select>
+            </label>
+            {field('qwenServeUrl', 'Адрес Qwen Serve', 'http://127.0.0.1:4170')}
+          </div>
           <div className="form-grid">
             {options.map(([key, label]) => <label className="check" key={key}>
               <input type="checkbox" checked={formState[key]} onChange={e => updateForm(key, e.target.checked)} />{label}

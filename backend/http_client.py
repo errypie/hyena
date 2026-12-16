@@ -2,13 +2,23 @@ import asyncio
 import shlex
 import ssl
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
 
 from .config import AppConfig, RoleConfig
 from .normalizer import compute_body_hash, summarize_json_structure
+
+DEFAULT_SESSION_KILLER_PATHS = (
+    "logout",
+    "signout",
+    "logoff",
+    "log-out",
+    "sign-out",
+    "kill-session",
+    "revoke-session",
+)
 
 
 class AsyncRateLimiter:
@@ -29,11 +39,19 @@ class AsyncRateLimiter:
 
 
 class RoleHttpClientPool:
-    """Manages per-role httpx.AsyncClient instances with TLS certs, cookies, headers, and Scope Guard."""
+    """
+    Manages per-role httpx.AsyncClient instances with:
+    - Immutable raw Cookie header pinning (prevents Set-Cookie from corrupting role sessions!)
+    - Central logout/session-killer path protection across crawl, fuzz, and replay
+    - TLS CA / mTLS client certificates, Scope Guard, Rate Limiter, and full per-role request recording
+    """
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.allowed_hosts = set(config.target.resolved_allowed_hosts())
+        self.blocked_keywords = tuple(
+            sorted(set(DEFAULT_SESSION_KILLER_PATHS) | {k.lower() for k in config.replay.blocked_path_keywords if k})
+        )
         self.rate_limiter = AsyncRateLimiter(config.replay.requests_per_second)
         self.semaphore = asyncio.Semaphore(max(1, config.replay.concurrency))
         self._clients: Dict[str, httpx.AsyncClient] = {}
@@ -45,6 +63,10 @@ class RoleHttpClientPool:
             return False
         host = (parsed.hostname or "").lower()
         return host in self.allowed_hosts
+
+    def is_blocked_path(self, url: str) -> bool:
+        path = (urlparse(url).path or "").lower()
+        return any(kw in path for kw in self.blocked_keywords)
 
     def _build_ssl_verify(self) -> Any:
         tls = self.config.tls
@@ -63,18 +85,39 @@ class RoleHttpClientPool:
             return cert_path
         return None
 
+    def _build_outbound_headers(
+        self, role: RoleConfig, content_type: Optional[str] = None
+    ) -> Dict[str, str]:
+        """Build exact immutable request headers for a role (raw Cookie pinned verbatim)."""
+        headers: Dict[str, str] = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, text/html, */*",
+        }
+        has_cookie_hdr = False
+        for k, v in role.headers.items():
+            if k.lower() == "cookie":
+                has_cookie_hdr = True
+            headers[k] = v
+
+        raw_cookie = role.raw_cookie_header()
+        if raw_cookie and not has_cookie_hdr:
+            headers["Cookie"] = raw_cookie
+
+        if content_type and not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = content_type
+        return headers
+
     def get_client(self, role_name: str) -> httpx.AsyncClient:
         if role_name not in self._clients:
             role = self._roles_by_name[role_name]
-            headers = {"User-Agent": "RBAC-Atlas/0.1 (Authorized Internal AppSec Audit)"}
-            headers.update(role.headers)
             verify = self._build_ssl_verify()
             cert = self._build_client_cert(role)
+            # IMPORTANT: Do NOT pass cookies= to AsyncClient!
+            # Passing cookies into httpx's mutable jar lets Set-Cookie responses overwrite/clear
+            # the user's configured session mid-scan. We send the exact pinned Cookie header per request instead.
             self._clients[role_name] = httpx.AsyncClient(
                 verify=verify,
                 cert=cert,
-                cookies=role.normalized_cookies(),
-                headers=headers,
                 timeout=httpx.Timeout(self.config.replay.timeout_seconds),
                 follow_redirects=False,
                 http2=False,
@@ -106,10 +149,9 @@ class RoleHttpClientPool:
             parts.extend(["-H", f"{k}: {v}"])
         if content_type and not any(k.lower() == "content-type" for k in role.headers):
             parts.extend(["-H", f"Content-Type: {content_type}"])
-        cookies = role.normalized_cookies()
-        if cookies:
-            cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            parts.extend(["-H", f"Cookie: {cookie_str}"])
+        raw_cookie = role.raw_cookie_header()
+        if raw_cookie and not any(k.lower() == "cookie" for k in role.headers):
+            parts.extend(["-H", f"Cookie: {raw_cookie}"])
         if body:
             parts.extend(["--data-raw", body[:2000]])
         parts.append(url)
@@ -126,12 +168,31 @@ class RoleHttpClientPool:
         max_preview_chars: int = 4000,
     ) -> Dict[str, Any]:
         role = self._roles_by_name[role_name]
+        outbound_headers = self._build_outbound_headers(role, content_type=content_type)
+        base_req_meta = {
+            "request_method": method.upper(),
+            "request_url": url,
+            "request_headers": outbound_headers,
+            "request_body": body[:4000] if body else None,
+        }
+
         if not self.is_in_scope(url):
             return {
+                **base_req_meta,
                 "role_name": role_name,
                 "privilege_level": role.privilege_level,
                 "status_code": None,
                 "error": f"Blocked by Scope Guard: {url}",
+                "curl_command": self.build_curl(method, url, role_name, body=body, content_type=content_type),
+            }
+
+        if self.is_blocked_path(url):
+            return {
+                **base_req_meta,
+                "role_name": role_name,
+                "privilege_level": role.privilege_level,
+                "status_code": None,
+                "error": f"Blocked session-sensitive path: {url}",
                 "curl_command": self.build_curl(method, url, role_name, body=body, content_type=content_type),
             }
 
@@ -140,15 +201,17 @@ class RoleHttpClientPool:
             client = self.get_client(role_name)
             t0 = time.monotonic()
             try:
-                req_kwargs: Dict[str, Any] = {}
+                # Ensure httpx cookie jar stays empty so Set-Cookie never mutates role sessions
+                client.cookies.clear()
+                req_kwargs: Dict[str, Any] = {"headers": outbound_headers}
                 if body is not None:
                     req_kwargs["content"] = body.encode("utf-8")
-                    if content_type:
-                        req_kwargs["headers"] = {"Content-Type": content_type}
                 resp = await client.request(method.upper(), url, **req_kwargs)
+                client.cookies.clear()
+
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 raw_bytes = resp.content or b""
-                content_type = resp.headers.get("content-type", "")
+                resp_ct = resp.headers.get("content-type", "")
                 text = ""
                 if raw_bytes:
                     try:
@@ -157,7 +220,7 @@ class RoleHttpClientPool:
                         text = raw_bytes.decode("utf-8", errors="replace")
 
                 json_summary = None
-                if "json" in content_type.lower() or text.lstrip().startswith(("{", "[")):
+                if "json" in resp_ct.lower() or text.lstrip().startswith(("{", "[")):
                     json_summary = summarize_json_structure(text)
 
                 interesting_headers = {
@@ -177,10 +240,11 @@ class RoleHttpClientPool:
                 }
 
                 return {
+                    **base_req_meta,
                     "role_name": role_name,
                     "privilege_level": role.privilege_level,
                     "status_code": resp.status_code,
-                    "content_type": content_type,
+                    "content_type": resp_ct,
                     "body_size": len(raw_bytes),
                     "body_hash": compute_body_hash(raw_bytes),
                     "body_preview": text[:max_preview_chars],
@@ -195,6 +259,7 @@ class RoleHttpClientPool:
             except Exception as exc:
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 return {
+                    **base_req_meta,
                     "role_name": role_name,
                     "privilege_level": role.privilege_level,
                     "status_code": None,

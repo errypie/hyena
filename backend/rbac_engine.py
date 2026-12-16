@@ -2,7 +2,8 @@ import asyncio
 import difflib
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
 from .config import AppConfig, RoleConfig
 from .crawler import discover_from_crawl
@@ -16,8 +17,21 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 SOFT_DENY_PATTERNS = re.compile(
     r"(access\s*denied|forbidden|unauthorized|not\s*authorized|permission\s*denied|"
-    r"insufficient\s*privileges|requires?\s*admin|admin\s*only|please\s*log\s*in|"
-    r"недостаточно\s*прав|доступ\s*запрещ|требуется\s*авторизац)",
+    r"insufficient\s*privileges|requires?\s*admin|admin\s*only|"
+    r"недостаточно\s*прав|доступ\s*запрещ|нет\s*прав)",
+    re.IGNORECASE,
+)
+
+SOFT_LOGIN_PATTERNS = re.compile(
+    r"(please\s*log\s*in|sign\s*in\s*to|session\s*expired|login\s*required|"
+    r"требуется\s*авторизац|войдите\s*в\s*систему|вход\s*в\s*систему|сессия\s*истекл|"
+    r"<form[^>]+(?:login|signin|auth))",
+    re.IGNORECASE,
+)
+
+SOFT_404_PATTERNS = re.compile(
+    r"(page\s*not\s*found|404\s*not\s*found|resource\s*not\s*found|cannot\s*get\s*/|"
+    r"страница\s*не\s*найден|ничего\s*не\s*найдено|ошибка\s*404|<title>\s*404)",
     re.IGNORECASE,
 )
 
@@ -29,16 +43,35 @@ SENSITIVE_PATH_HINTS = (
 )
 
 
-def _is_soft_denied(resp: Dict[str, Any]) -> Tuple[bool, str]:
+def _classify_single_response(resp: Dict[str, Any]) -> Tuple[int, str, bool]:
+    """
+    Deterministic effective status classification for a single role response.
+    Returns (effective_status, meaning, is_auth_failure).
+    """
     status = resp.get("status_code")
-    if status in (401, 403):
-        return True, f"HTTP {status}"
+    if status is None:
+        return 0, "Нет ответа", False
+    if status == 401:
+        return 401, "HTTP 401 · Не авторизован", True
+    if status == 403:
+        return 403, "HTTP 403 · Доступ запрещён", False
+    if status == 404:
+        return 404, "HTTP 404 · Не найдено", False
+    if status == 405:
+        return 405, "HTTP 405 · Требуется другой метод", False
+    if status >= 500:
+        return status, f"HTTP {status} · Ошибка сервера", False
+
     loc = (resp.get("redirect_location") or "").lower()
     if status in (301, 302, 303, 307, 308) and any(h in loc for h in LOGIN_REDIRECT_HINTS):
-        return True, f"Redirect to login ({resp.get('redirect_location')})"
+        return 401, f"Редирект на вход ({resp.get('redirect_location')})", True
 
     body = (resp.get("body_preview") or "").strip()
     if status == 200 and body:
+        # Check soft-404 HTML/JSON ("200 OK" + "Страница не найдена")
+        if SOFT_404_PATTERNS.search(body[:2000]):
+            return 404, "Мягкий 404 (в теле 'Страница не найдена')", False
+
         # Check JSON error envelope like {"ok": false, "error": "Access denied"}
         if body.startswith("{"):
             try:
@@ -46,15 +79,23 @@ def _is_soft_denied(resp: Dict[str, Any]) -> Tuple[bool, str]:
                 if isinstance(obj, dict):
                     if obj.get("ok") is False or obj.get("success") is False:
                         if SOFT_DENY_PATTERNS.search(body):
-                            return True, "Soft-403 JSON envelope (ok=false + deny message)"
-                    if set(obj.keys()) <= {"error", "message", "detail", "code", "status"} and SOFT_DENY_PATTERNS.search(body):
-                        return True, "Soft-403 JSON error payload"
+                            return 403, "Мягкий 403 JSON (ok=false + запрет)", False
+                        if SOFT_LOGIN_PATTERNS.search(body):
+                            return 401, "Мягкий 401 JSON (требуется вход)", True
+                    if set(obj.keys()) <= {"error", "message", "detail", "code", "status"}:
+                        if SOFT_DENY_PATTERNS.search(body):
+                            return 403, "Мягкий 403 JSON (отказ в доступе)", False
+                        if SOFT_LOGIN_PATTERNS.search(body):
+                            return 401, "Мягкий 401 JSON (не авторизован)", True
             except Exception:
                 pass
-        # Small HTML login page or plain deny message
-        if len(body) < 1200 and SOFT_DENY_PATTERNS.search(body):
-            return True, "Soft-deny text in 200 OK body"
-    return False, ""
+
+        if len(body) < 3500 and SOFT_LOGIN_PATTERNS.search(body):
+            return 401, "Мягкий 401 (форма входа / истекла сессия)", True
+        if len(body) < 1500 and SOFT_DENY_PATTERNS.search(body):
+            return 403, "Мягкий 403 (отказ в теле ответа)", False
+
+    return status, f"HTTP {status} · Получен ответ ({resp.get('body_size', 0)} Б)", False
 
 
 def _is_empty_collection_or_body(resp: Dict[str, Any]) -> bool:
@@ -65,7 +106,6 @@ def _is_empty_collection_or_body(resp: Dict[str, Any]) -> bool:
         try:
             obj = json.loads(body)
             if isinstance(obj, dict):
-                # e.g. {"items": [], "total": 0}
                 non_empty_list = any(isinstance(v, list) and len(v) > 0 for v in obj.values())
                 has_empty_list = any(isinstance(v, list) and len(v) == 0 for v in obj.values())
                 if has_empty_list and not non_empty_list and len(obj) <= 4:
@@ -89,35 +129,93 @@ def evaluate_deterministic(
     responses_by_role: Dict[str, Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], bool]:
     """
-    Fast deterministic RBAC evaluator.
+    Fast deterministic RBAC evaluator (also populates per-role effective status & user hints).
     Returns (heuristic_assessment, should_send_to_llm).
     """
     path = endpoint["normalized_path"].lower()
     discovered_roles = set(endpoint.get("discovered_by_roles") or [])
     highest_role = roles_desc[0]
+
+    role_evals: Dict[str, Dict[str, Any]] = {}
+    for r in roles_desc:
+        resp = responses_by_role.get(r.name, {})
+        eff, meaning, is_auth_fail = _classify_single_response(resp)
+        role_evals[r.name] = {
+            "effective_status": eff,
+            "meaning": meaning,
+            "is_auth_failure": is_auth_fail,
+        }
+
     high_resp = responses_by_role.get(highest_role.name, {})
-    high_status = high_resp.get("status_code")
+    high_eval = role_evals[highest_role.name]
+    high_eff = high_eval["effective_status"]
 
     flags: List[str] = []
     affected_roles: List[str] = []
 
-    if high_status is None or high_status >= 500 or high_status == 404:
+    # Check if every role got 404 / soft-404
+    if all(role_evals[r.name]["effective_status"] == 404 for r in roles_desc):
         return (
             {
-                "verdict": "OK_PROTECTED",
+                "verdict": "OK_NOT_FOUND",
                 "severity": "info",
-                "confidence": 0.9,
+                "confidence": 0.92,
                 "expected_min_role": highest_role.name,
                 "affected_roles": [],
-                "deterministic_flags": [f"highest_role_status={high_status}"],
-                "llm_explanation": f"Эндпоинт недоступен или вернул {high_status} даже под старшей ролью ({highest_role.name}).",
-                "llm_evidence": f"{highest_role.name}: HTTP {high_status}",
+                "deterministic_flags": ["soft_or_hard_404_all_roles"],
+                "role_evaluations": role_evals,
+                "user_hint": "Страница или API не существует (реальный код 404, даже если сервер вернул HTTP 200).",
+                "llm_explanation": "Все роли получили 404 или мягкую страницу «Не найдено».",
+                "llm_evidence": "; ".join(f"{r.name}:{role_evals[r.name]['meaning']}" for r in roles_desc),
                 "analyzed_by": "heuristic",
             },
-            False,
+            True,
         )
 
-    if high_status == 405:
+    # Check if any authenticated role failed auth (expired/invalid cookie!)
+    failed_auth_roles = [
+        r.name for r in roles_desc if r.privilege_level > 0 and role_evals[r.name]["is_auth_failure"]
+    ]
+    if failed_auth_roles and high_eff == 401:
+        return (
+            {
+                "verdict": "SESSION_EXPIRED",
+                "severity": "info",
+                "confidence": 0.90,
+                "expected_min_role": highest_role.name,
+                "affected_roles": [],
+                "deterministic_flags": [f"auth_failed:{','.join(failed_auth_roles)}"],
+                "role_evaluations": role_evals,
+                "user_hint": (
+                    f"Сервер отклонил сессию роли {', '.join(failed_auth_roles)} (401 / форма входа). "
+                    f"Проверьте актуальность Cookie и перезапустите скан."
+                ),
+                "llm_explanation": f"Для авторизованной роли ({', '.join(failed_auth_roles)}) сервер вернул отказ аутентификации.",
+                "llm_evidence": "; ".join(f"{r}:{role_evals[r]['meaning']}" for r in failed_auth_roles),
+                "analyzed_by": "heuristic",
+            },
+            True,
+        )
+
+    if high_eff == 0 or high_eff >= 500 or high_eff == 404:
+        return (
+            {
+                "verdict": "OK_NOT_FOUND" if high_eff == 404 else "OK_PROTECTED",
+                "severity": "info",
+                "confidence": 0.85,
+                "expected_min_role": highest_role.name,
+                "affected_roles": [],
+                "deterministic_flags": [f"highest_role_effective={high_eff}"],
+                "role_evaluations": role_evals,
+                "user_hint": f"Под старшей ролью ({highest_role.name}) эндпоинт вернул {high_eff}.",
+                "llm_explanation": f"Эндпоинт недоступен или вернул {high_eff} даже под старшей ролью ({highest_role.name}).",
+                "llm_evidence": f"{highest_role.name}: {high_eval['meaning']}",
+                "analyzed_by": "heuristic",
+            },
+            True,
+        )
+
+    if high_eff == 405:
         return (
             {
                 "verdict": "SUSPICIOUS_REVIEW",
@@ -126,15 +224,16 @@ def evaluate_deterministic(
                 "expected_min_role": highest_role.name,
                 "affected_roles": [],
                 "deterministic_flags": ["method_not_allowed_405"],
-                "llm_explanation": "Эндпоинт существует, но требует другой HTTP-метод (405 Method Not Allowed). Проверьте POST/PUT/PATCH отдельно.",
+                "role_evaluations": role_evals,
+                "user_hint": "Эндпоинт требует другой HTTP-метод (вероятно POST/PUT) — проверьте через HAR или вручную.",
+                "llm_explanation": "Эндпоинт существует, но требует другой HTTP-метод (405 Method Not Allowed).",
                 "llm_evidence": f"Allow: {(high_resp.get('headers') or {}).get('allow', 'unknown')}",
                 "analyzed_by": "heuristic",
             },
             False,
         )
 
-    high_denied, _ = _is_soft_denied(high_resp)
-    if high_denied:
+    if high_eff == 403:
         return (
             {
                 "verdict": "OK_PROTECTED",
@@ -142,30 +241,34 @@ def evaluate_deterministic(
                 "confidence": 0.85,
                 "expected_min_role": highest_role.name,
                 "affected_roles": [],
-                "deterministic_flags": ["highest_role_denied"],
-                "llm_explanation": f"Даже старшая роль ({highest_role.name}) получила отказ ({high_status}).",
-                "llm_evidence": f"{highest_role.name}: HTTP {high_status}",
+                "deterministic_flags": ["highest_role_forbidden"],
+                "role_evaluations": role_evals,
+                "user_hint": f"Даже старшая роль ({highest_role.name}) получила 403 — возможно, нужна более высокая роль.",
+                "llm_explanation": f"Старшая роль ({highest_role.name}) получила отказ доступа ({high_eval['meaning']}).",
+                "llm_evidence": f"{highest_role.name}: {high_eval['meaning']}",
                 "analyzed_by": "heuristic",
             },
-            False,
+            True,
         )
 
     # Compare every lower role against the highest role
     has_unauth_access = False
     has_lower_auth_access = False
     max_similarity = 0.0
-    soft_denied_roles: List[str] = []
+    blocked_notes: List[str] = []
 
     for role in roles_desc[1:]:
         low_resp = responses_by_role.get(role.name, {})
-        low_status = low_resp.get("status_code")
-        denied, deny_reason = _is_soft_denied(low_resp)
-        if denied:
-            soft_denied_roles.append(f"{role.name}:{deny_reason}")
+        low_eval = role_evals[role.name]
+        low_eff = low_eval["effective_status"]
+
+        if low_eff in (401, 403, 404):
+            blocked_notes.append(f"{role.name}:{low_eval['meaning']}")
             continue
-        if low_status and 200 <= low_status < 300:
+        if 200 <= low_eff < 300:
             if _is_empty_collection_or_body(low_resp) and not _is_empty_collection_or_body(high_resp):
                 flags.append(f"{role.name}:empty_filtered_200")
+                blocked_notes.append(f"{role.name}:пустой ответ (отфильтровано)")
                 continue
             sim = _body_similarity(high_resp.get("body_preview") or "", low_resp.get("body_preview") or "")
             max_similarity = max(max_similarity, sim)
@@ -177,23 +280,29 @@ def evaluate_deterministic(
                 has_lower_auth_access = True
 
     if not affected_roles:
-        extra = f" Отсеяны soft-deny: {', '.join(soft_denied_roles)}." if soft_denied_roles else ""
+        hint = "Доступ ограничен корректно."
+        if failed_auth_roles:
+            hint = (
+                f"Внимание: роль {', '.join(failed_auth_roles)} получила 401/вход — убедитесь, что её Cookie не протухла, "
+                f"иначе отказ вызван не правами, а отсутствием сессии."
+            )
         return (
             {
                 "verdict": "OK_PROTECTED",
                 "severity": "info",
-                "confidence": 0.95,
+                "confidence": 0.95 if not failed_auth_roles else 0.60,
                 "expected_min_role": highest_role.name,
                 "affected_roles": [],
-                "deterministic_flags": soft_denied_roles or ["all_lower_roles_blocked"],
-                "llm_explanation": f"Доступ корректно ограничен: младшие роли получили отказ.{extra}",
-                "llm_evidence": "; ".join(soft_denied_roles) if soft_denied_roles else "Lower roles blocked",
+                "deterministic_flags": blocked_notes or ["all_lower_roles_blocked"],
+                "role_evaluations": role_evals,
+                "user_hint": hint,
+                "llm_explanation": f"Доступ ограничен: младшие роли не получили данные ({'; '.join(blocked_notes)}).",
+                "llm_evidence": "; ".join(blocked_notes) if blocked_notes else "Lower roles blocked",
                 "analyzed_by": "heuristic",
             },
-            False,
+            True,
         )
 
-    # Lower role(s) got 200 OK with non-empty, non-soft-denied body!
     is_sensitive_path = any(h in path for h in SENSITIVE_PATH_HINTS)
     is_public_path = any(h in path for h in PUBLIC_PATH_HINTS) or path in ("/", "/index.html")
     only_discovered_by_high = discovered_roles == {highest_role.name}
@@ -205,70 +314,117 @@ def evaluate_deterministic(
     if is_public_path:
         flags.append("public_path_hint")
 
-    # Decide heuristic verdict (and always mark for LLM semantic analysis if LLM is enabled!)
     if is_public_path and not is_sensitive_path:
-        assessment = {
-            "verdict": "OK_PUBLIC",
-            "severity": "info",
-            "confidence": 0.80,
-            "expected_min_role": "unauth" if has_unauth_access else affected_roles[-1],
-            "affected_roles": affected_roles,
-            "deterministic_flags": flags,
-            "llm_explanation": "Эндпоинт выглядит как публичный ресурс/справочник (доступен младшим ролям).",
-            "llm_evidence": f"Путь похож на публичный; схожесть ответа с {highest_role.name}: {max_similarity}",
-            "analyzed_by": "heuristic",
-        }
-        return assessment, True
+        return (
+            {
+                "verdict": "OK_PUBLIC",
+                "severity": "info",
+                "confidence": 0.80,
+                "expected_min_role": "unauth" if has_unauth_access else affected_roles[-1],
+                "affected_roles": affected_roles,
+                "deterministic_flags": flags,
+                "role_evaluations": role_evals,
+                "user_hint": "Похоже на публичный справочник/страницу. Подтвердите «Ожидаемый доступ», если так и должно быть.",
+                "llm_explanation": "Эндпоинт выглядит как публичный ресурс (доступен младшим ролям).",
+                "llm_evidence": f"Схожесть с {highest_role.name}: {int(max_similarity * 100)}%",
+                "analyzed_by": "heuristic",
+            },
+            True,
+        )
 
     if has_unauth_access and (is_sensitive_path or only_discovered_by_high or "/api" in path):
-        assessment = {
-            "verdict": "VULNERABLE_UNAUTH",
-            "severity": "critical" if is_sensitive_path else "high",
-            "confidence": 0.88 if (is_sensitive_path and max_similarity >= 0.7) else 0.72,
-            "expected_min_role": highest_role.name,
-            "affected_roles": affected_roles,
-            "deterministic_flags": flags,
-            "llm_explanation": (
-                f"Неавторизованный доступ (unauth) к чувствительному эндпоинту {endpoint['normalized_path']}! "
-                f"Ответ совпадает со старшей ролью ({highest_role.name}) на {int(max_similarity * 100)}%."
-            ),
-            "llm_evidence": f"HTTP 200 без авторизации, body_size={responses_by_role[affected_roles[-1]].get('body_size')}, sim={max_similarity}",
-            "analyzed_by": "heuristic",
-        }
-        return assessment, True
+        return (
+            {
+                "verdict": "VULNERABLE_UNAUTH",
+                "severity": "critical" if is_sensitive_path else "high",
+                "confidence": 0.88 if (is_sensitive_path and max_similarity >= 0.7) else 0.72,
+                "expected_min_role": highest_role.name,
+                "affected_roles": affected_roles,
+                "deterministic_flags": flags,
+                "role_evaluations": role_evals,
+                "user_hint": f"Проверьте: гость (unauth) получил HTTP 200 на {endpoint['normalized_path']} без авторизации!",
+                "llm_explanation": (
+                    f"Неавторизованный доступ к эндпоинту {endpoint['normalized_path']}. "
+                    f"Ответ совпадает со старшей ролью ({highest_role.name}) на {int(max_similarity * 100)}%."
+                ),
+                "llm_evidence": f"HTTP 200 без авторизации, sim={max_similarity}",
+                "analyzed_by": "heuristic",
+            },
+            True,
+        )
 
     if has_lower_auth_access and (is_sensitive_path or only_discovered_by_high):
-        assessment = {
-            "verdict": "VULNERABLE_BFLA",
-            "severity": "high" if is_sensitive_path else "medium",
-            "confidence": 0.86 if (is_sensitive_path and max_similarity >= 0.7) else 0.70,
-            "expected_min_role": highest_role.name,
+        return (
+            {
+                "verdict": "VULNERABLE_BFLA",
+                "severity": "high" if is_sensitive_path else "medium",
+                "confidence": 0.86 if (is_sensitive_path and max_similarity >= 0.7) else 0.70,
+                "expected_min_role": highest_role.name,
+                "affected_roles": affected_roles,
+                "deterministic_flags": flags,
+                "role_evaluations": role_evals,
+                "user_hint": f"Проверьте права: роль {', '.join(affected_roles)} получила доступ к админскому маршруту.",
+                "llm_explanation": (
+                    f"Вероятный обход прав (BFLA): роль {', '.join(affected_roles)} получила HTTP 200 "
+                    f"на {endpoint['normalized_path']} (схожесть с {highest_role.name}: {int(max_similarity * 100)}%)."
+                ),
+                "llm_evidence": f"Роли {affected_roles} получили HTTP 200; флаги: {', '.join(flags)}",
+                "analyzed_by": "heuristic",
+            },
+            True,
+        )
+
+    return (
+        {
+            "verdict": "SUSPICIOUS_REVIEW",
+            "severity": "low",
+            "confidence": 0.55,
+            "expected_min_role": affected_roles[-1],
             "affected_roles": affected_roles,
             "deterministic_flags": flags,
+            "role_evaluations": role_evals,
+            "user_hint": "Эндпоинт доступен разным ролям — сравните ответы и отметьте, ожидаемо ли это.",
             "llm_explanation": (
-                f"Вероятный обход разграничения прав (BFLA): роль {', '.join(affected_roles)} получила "
-                f"HTTP 200 на эндпоинт {endpoint['normalized_path']} (схожесть с {highest_role.name}: {int(max_similarity * 100)}%)."
+                f"Эндпоинт доступен нескольким ролям ({', '.join([highest_role.name] + affected_roles)}). "
+                f"Схожесть ответов: {int(max_similarity * 100)}%."
             ),
-            "llm_evidence": f"Роли {affected_roles} получили HTTP 200; флаги: {', '.join(flags)}",
+            "llm_evidence": f"HTTP 200 для {', '.join(affected_roles)}, sim={max_similarity}",
             "analyzed_by": "heuristic",
-        }
-        return assessment, True
+        },
+        True,
+    )
 
-    assessment = {
-        "verdict": "SUSPICIOUS_REVIEW",
-        "severity": "low",
-        "confidence": 0.55,
-        "expected_min_role": affected_roles[-1],
-        "affected_roles": affected_roles,
-        "deterministic_flags": flags,
-        "llm_explanation": (
-            f"Эндпоинт доступен сразу нескольким ролям ({', '.join([highest_role.name] + affected_roles)}). "
-            f"Уточните, должен ли он быть общим (схожесть ответов: {int(max_similarity * 100)}%)."
-        ),
-        "llm_evidence": f"HTTP 200 для {', '.join(affected_roles)}, sim={max_similarity}",
-        "analyzed_by": "heuristic",
-    }
-    return assessment, True
+
+async def _check_role_sessions(
+    config: AppConfig,
+    roles_desc: List[RoleConfig],
+    pool: RoleHttpClientPool,
+    log: Callable[[str, str], None],
+    stage_label: str,
+) -> Dict[str, bool]:
+    """Verify every authenticated role's cookie works on the target before/after crawl."""
+    probe_path = config.target.seed_paths[0] if config.target.seed_paths else "/"
+    probe_url = urljoin(config.target.base_url + "/", probe_path.lstrip("/"))
+    health: Dict[str, bool] = {}
+
+    for role in roles_desc:
+        if role.privilege_level <= 0:
+            health[role.name] = True
+            continue
+        resp = await pool.request(role.name, "GET", probe_url, max_preview_chars=2000)
+        eff, meaning, is_auth_fail = _classify_single_response(resp)
+        ok = not is_auth_fail and resp.get("status_code") is not None
+        health[role.name] = ok
+        cookie_cnt = len(role.normalized_cookies())
+        if ok:
+            log(f"[Session {stage_label}] Роль '{role.name}' OK (кук: {cookie_cnt}, {probe_path} -> HTTP {resp.get('status_code')})", "INFO")
+        else:
+            log(
+                f"[Session {stage_label}] ВНИМАНИЕ: роль '{role.name}' не авторизована на {probe_path} "
+                f"({meaning}, кук: {cookie_cnt}). Проверьте актуальность Cookie!",
+                "WARNING",
+            )
+    return health
 
 
 async def run_scan_pipeline(
@@ -279,12 +435,12 @@ async def run_scan_pipeline(
 ) -> None:
     """
     Full background scan workflow:
-    0. Optional HAR import (from UI uploads or role.har_path) + auto-auth extraction
-    1. Crawl + JS Lazy-Chunk Mining + OpenAPI + Optional Interactive Playwright SPA Crawler
-    2. Multi-level Recursive Contextual Directory & Endpoint Fuzzing (+ optional ffuf)
-    3. Cross-Role Replay Matrix (Admin vs User vs Unauth)
-    4. Heuristic + LLM Semantic Diff Analysis (DeepSeek / Qwen via gigacode)
-    5. Adversarial Validator Skeptic (DeepSeek) to cut false positives
+    0. HAR import + auto-auth extraction
+    1. Pre-flight session check + Crawl + JS Lazy-Chunk Mining + API Chaining + Playwright SPA
+    2. Multi-level recursive contextual directory & API fuzzing
+    3. Cross-Role Replay Matrix (immutable pinned Cookie headers, per-role request transcript)
+    4. Parallel Always-Analyze LLM Semantic Diff (Qwen Serve :4170 priority -> GigaCode :8765)
+    5. Adversarial Validator Skeptic + Session-Expiry Diagnostics
     """
 
     def log(msg: str, level: str = "INFO") -> None:
@@ -295,7 +451,7 @@ async def run_scan_pipeline(
     roles_desc = config.sorted_roles_desc()
     js_hints = set()
 
-    # ---------------- Phase 0: HAR Import (before HTTP pool so extracted cookies apply!) ----------------
+    # ---------------- Phase 0: HAR Import ----------------
     har_imported_count = 0
     for role in roles_desc:
         parsed_har: Optional[Dict[str, Any]] = None
@@ -348,6 +504,9 @@ async def run_scan_pipeline(
         storage.update_scan(scan_id, status="running", phase="initializing_llm", progress=3)
         await llm.initialize(log=log)
 
+        # Pre-flight session check for all authenticated roles
+        await _check_role_sessions(config, roles_desc, pool, log, "до обхода")
+
         storage.update_scan(scan_id, status="running", phase="crawling", progress=8)
         log(
             f"Старт сканирования '{config.target.name}' ({config.target.base_url}). "
@@ -355,7 +514,7 @@ async def run_scan_pipeline(
             + (f" | Импортировано из HAR: {har_imported_count}" if har_imported_count else "")
         )
 
-        # ---------------- Phase 1: Crawl + JS Chunks + OpenAPI (+ optional Playwright) ----------------
+        # ---------------- Phase 1: Crawl + JS Chunks + API Chaining + Playwright ----------------
         if config.crawl.enabled:
             discovered, crawl_js_hints = await discover_from_crawl(config, pool, log)
             js_hints.update(crawl_js_hints)
@@ -414,19 +573,20 @@ async def run_scan_pipeline(
             stats={"total_endpoints": len(all_endpoints)},
         )
 
+        # Re-verify sessions right before cross-role replay
+        await _check_role_sessions(config, roles_desc, pool, log, "перед реплеем")
+
         # ---------------- Phase 3: Multi-Role Cross-Replay Matrix ----------------
-        blocked_kw = [k.lower() for k in config.replay.blocked_path_keywords]
         replayed_map: Dict[int, Dict[str, Dict[str, Any]]] = {}
 
         async def _replay_endpoint(ep: Dict[str, Any]) -> None:
             method = ep["method"].upper()
-            path_lower = ep["normalized_path"].lower()
+            url = ep["sample_url"]
 
-            if any(k in path_lower for k in blocked_kw):
-                log(f"[Replay] Пропущен защищённый путь: {method} {ep['normalized_path']}")
+            if pool.is_blocked_path(url):
+                log(f"[Replay] Пропущен защищённый от разлогина путь: {method} {ep['normalized_path']}")
                 return
             if method not in SAFE_METHODS and not config.replay.allow_mutating_methods:
-                # Record as skipped mutating method so analyst still sees it on the API map!
                 for r in roles_desc:
                     storage.save_role_response(
                         scan_id,
@@ -435,11 +595,13 @@ async def run_scan_pipeline(
                             "role_name": r.name,
                             "privilege_level": r.privilege_level,
                             "status_code": None,
+                            "request_method": method,
+                            "request_url": url,
+                            "request_headers": pool._build_outbound_headers(r, content_type=ep.get("sample_content_type")),
+                            "request_body": ep.get("sample_body"),
                             "error": f"Skipped mutating method {method} (safe mode)",
                             "curl_command": pool.build_curl(
-                                method,
-                                ep["sample_url"],
-                                r.name,
+                                method, url, r.name,
                                 body=ep.get("sample_body"),
                                 content_type=ep.get("sample_content_type"),
                             ),
@@ -452,16 +614,18 @@ async def run_scan_pipeline(
                 resp = await pool.request(
                     r.name,
                     method,
-                    ep["sample_url"],
+                    url,
                     body=ep.get("sample_body") if method not in SAFE_METHODS else None,
                     content_type=ep.get("sample_content_type") if method not in SAFE_METHODS else None,
                     max_preview_chars=max(4000, config.llm.max_body_chars_for_llm),
                 )
+                eff, meaning, _ = _classify_single_response(resp)
+                resp["effective_status"] = eff
+                resp["effective_meaning"] = meaning
                 storage.save_role_response(scan_id, ep["id"], resp)
                 ep_resps[r.name] = resp
             replayed_map[ep["id"]] = ep_resps
 
-        # Process in batches so progress updates smoothly in the UI
         batch_size = max(4, config.replay.concurrency)
         for i in range(0, len(all_endpoints), batch_size):
             batch = all_endpoints[i : i + batch_size]
@@ -471,14 +635,20 @@ async def run_scan_pipeline(
 
         log(f"[Phase 3] Кросс-реплей завершён для {len(replayed_map)} эндпоинтов по {len(roles_desc)} ролям")
 
-        # ---------------- Phase 4 & 5: Semantic Diff + Adversarial Validation ----------------
+        # ---------------- Phase 4 & 5: Parallel Always-Analyze LLM + Adversarial Validation ----------------
         storage.update_scan(scan_id, phase="analyzing", progress=72)
-        llm_calls = 0
-        validator_calls = 0
-        anomalies_count = 0
-        review_count = 0
+        llm_sem = asyncio.Semaphore(max(1, config.llm.llm_concurrency))
+        counters = {
+            "done": 0,
+            "llm_calls": 0,
+            "validator_calls": 0,
+            "anomalies": 0,
+            "review": 0,
+            "not_found": 0,
+        }
+        role_auth_failures: Dict[str, int] = {r.name: 0 for r in roles_desc if r.privilege_level > 0}
 
-        for idx, ep in enumerate(all_endpoints):
+        async def _analyze_one(ep: Dict[str, Any]) -> None:
             ep_resps = replayed_map.get(ep["id"])
             if not ep_resps:
                 storage.save_assessment(
@@ -491,79 +661,122 @@ async def run_scan_pipeline(
                         "expected_min_role": roles_desc[0].name,
                         "affected_roles": [],
                         "deterministic_flags": ["mutating_or_blocked_skipped"],
-                        "llm_explanation": "Запрос не переигрывался автоматически (мутирующий метод или в списке исключений). Проверьте вручную.",
+                        "user_hint": "Мутирующий метод не отправлялся автоматически. Проверьте вручную или включите реплей POST/PUT на стенде.",
+                        "llm_explanation": "Запрос не переигрывался автоматически (безопасный режим).",
                         "llm_evidence": f"{ep['method']} {ep['normalized_path']}",
                         "analyzed_by": "heuristic",
                     },
                 )
-                review_count += 1
-                continue
+                counters["review"] += 1
+                counters["done"] += 1
+                return
 
-            assessment, needs_llm = evaluate_deterministic(ep, roles_desc, ep_resps)
+            assessment, heuristic_wants_llm = evaluate_deterministic(ep, roles_desc, ep_resps)
             ordered_snaps = [ep_resps[r.name] for r in roles_desc if r.name in ep_resps]
 
-            # Stage 1 LLM: Semantic Diff Analyst
-            if needs_llm and llm.is_ready:
-                llm_calls += 1
-                llm_res = await llm.analyze_rbac_diff(
-                    ep, ordered_snaps, assessment.get("deterministic_flags", [])
-                )
-                if llm_res:
-                    assessment.update(
-                        {
-                            "verdict": str(llm_res.get("verdict") or assessment["verdict"]),
-                            "severity": str(llm_res.get("severity") or assessment["severity"]).lower(),
-                            "confidence": float(llm_res.get("confidence", assessment["confidence"])),
-                            "expected_min_role": llm_res.get("expected_min_role") or assessment.get("expected_min_role"),
-                            "affected_roles": llm_res.get("affected_roles") if isinstance(llm_res.get("affected_roles"), list) else assessment.get("affected_roles", []),
-                            "llm_explanation": str(llm_res.get("explanation") or assessment["llm_explanation"]),
-                            "llm_evidence": str(llm_res.get("evidence") or assessment["llm_evidence"]),
-                            "analyzed_by": f"llm:{llm.resolved_reasoning_model}",
-                        }
+            # Always analyze with LLM when always_analyze is True and LLM is online!
+            should_call_llm = llm.is_ready and (config.llm.always_analyze or heuristic_wants_llm)
+            if should_call_llm:
+                async with llm_sem:
+                    counters["llm_calls"] += 1
+                    llm_res = await llm.analyze_rbac_diff(
+                        ep, ordered_snaps, assessment.get("deterministic_flags", [])
                     )
+                    if llm_res:
+                        assessment.update(
+                            {
+                                "verdict": str(llm_res.get("verdict") or assessment["verdict"]),
+                                "severity": str(llm_res.get("severity") or assessment["severity"]).lower(),
+                                "confidence": float(llm_res.get("confidence", assessment["confidence"])),
+                                "expected_min_role": llm_res.get("expected_min_role") or assessment.get("expected_min_role"),
+                                "affected_roles": llm_res.get("affected_roles")
+                                if isinstance(llm_res.get("affected_roles"), list)
+                                else assessment.get("affected_roles", []),
+                                "user_hint": str(llm_res.get("user_hint") or assessment.get("user_hint") or ""),
+                                "llm_explanation": str(llm_res.get("explanation") or assessment["llm_explanation"]),
+                                "llm_evidence": str(llm_res.get("evidence") or assessment["llm_evidence"]),
+                                "analyzed_by": f"llm:{llm.resolved_reasoning_model}",
+                            }
+                        )
+                        if isinstance(llm_res.get("role_evaluations"), dict):
+                            assessment["role_evaluations"] = llm_res["role_evaluations"]
 
-            # Stage 2 LLM: Adversarial Skeptic Validator (only on flagged findings!)
-            if (
-                llm.is_ready
-                and config.llm.enable_adversarial_validator
-                and assessment["verdict"] in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR")
-            ):
-                validator_calls += 1
-                val_res = await llm.validate_finding_adversarially(ep, ordered_snaps, assessment)
-                if val_res:
-                    assessment["validator_status"] = str(val_res.get("validator_status", "CONFIRMED"))
-                    assessment["validator_notes"] = str(val_res.get("validator_notes", ""))
-                    if val_res.get("final_verdict"):
-                        assessment["verdict"] = str(val_res["final_verdict"])
-                    if val_res.get("final_severity"):
-                        assessment["severity"] = str(val_res["final_severity"]).lower()
-                    if val_res.get("final_confidence") is not None:
-                        assessment["confidence"] = float(val_res["final_confidence"])
-                    assessment["analyzed_by"] = f"llm+validator:{llm.resolved_reasoning_model}"
+                    # Stage 2: Adversarial Skeptic Validator on flagged vulnerabilities
+                    if (
+                        config.llm.enable_adversarial_validator
+                        and assessment["verdict"] in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR")
+                    ):
+                        counters["validator_calls"] += 1
+                        val_res = await llm.validate_finding_adversarially(ep, ordered_snaps, assessment)
+                        if val_res:
+                            assessment["validator_status"] = str(val_res.get("validator_status", "CONFIRMED"))
+                            assessment["validator_notes"] = str(val_res.get("validator_notes", ""))
+                            if val_res.get("final_verdict"):
+                                assessment["verdict"] = str(val_res["final_verdict"])
+                            if val_res.get("final_severity"):
+                                assessment["severity"] = str(val_res["final_severity"]).lower()
+                            if val_res.get("final_confidence") is not None:
+                                assessment["confidence"] = float(val_res["final_confidence"])
+                            assessment["analyzed_by"] = f"llm+validator:{llm.resolved_reasoning_model}"
+
+            # Persist per-role LLM effective status codes onto role_responses!
+            for rname, reval in (assessment.get("role_evaluations") or {}).items():
+                if not isinstance(reval, dict):
+                    continue
+                eff_st = reval.get("effective_status")
+                meaning = reval.get("meaning")
+                if isinstance(eff_st, int) or isinstance(meaning, str):
+                    storage.update_role_effective_status(
+                        ep["id"],
+                        rname,
+                        int(eff_st) if isinstance(eff_st, (int, float)) else None,
+                        str(meaning) if meaning else None,
+                    )
+                if rname in role_auth_failures and (reval.get("is_auth_failure") or eff_st == 401):
+                    role_auth_failures[rname] += 1
 
             storage.save_assessment(scan_id, ep["id"], assessment)
 
-            if assessment["verdict"] in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR"):
-                anomalies_count += 1
-            elif assessment["verdict"] == "SUSPICIOUS_REVIEW":
-                review_count += 1
+            v = assessment["verdict"]
+            if v in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR"):
+                counters["anomalies"] += 1
+            elif v in ("SUSPICIOUS_REVIEW", "SESSION_EXPIRED"):
+                counters["review"] += 1
+            elif v == "OK_NOT_FOUND":
+                counters["not_found"] += 1
 
-            pct = 72 + int(27 * ((idx + 1) / max(1, len(all_endpoints))))
-            storage.update_scan(scan_id, progress=pct)
+            counters["done"] += 1
+            if counters["done"] % 5 == 0 or counters["done"] == len(all_endpoints):
+                pct = 72 + int(27 * (counters["done"] / max(1, len(all_endpoints))))
+                storage.update_scan(scan_id, progress=pct)
+
+        await asyncio.gather(*[_analyze_one(ep) for ep in all_endpoints])
+
+        # Warn clearly if one of the roles had widespread auth failures across the scan
+        total_replayed = max(1, len(replayed_map))
+        for rname, fails in role_auth_failures.items():
+            if fails >= 3 and (fails / total_replayed) >= 0.4:
+                log(
+                    f"[Session] ВНИМАНИЕ: у роли '{rname}' зафиксирован отказ входа (401/форма входа) "
+                    f"на {fails} из {total_replayed} маршрутов! Вероятно, протухла Cookie или сессия сброшена сервером — обновите куки этой роли.",
+                    level="WARNING",
+                )
 
         stats = {
             "total_endpoints": len(all_endpoints),
             "replayed_endpoints": len(replayed_map),
-            "anomalies_found": anomalies_count,
-            "needs_review": review_count,
-            "llm_analyses": llm_calls,
-            "adversarial_validations": validator_calls,
+            "anomalies_found": counters["anomalies"],
+            "needs_review": counters["review"],
+            "not_found_filtered": counters["not_found"],
+            "llm_analyses": counters["llm_calls"],
+            "adversarial_validations": counters["validator_calls"],
         }
         storage.update_scan(scan_id, status="completed", phase="done", progress=100, stats=stats)
         log(
             f"[Done] Сканирование завершено! Эндпоинтов: {len(all_endpoints)}, "
-            f"аномалий доступа: {anomalies_count}, на ревью: {review_count} "
-            f"(LLM-вызовов: {llm_calls}, валидаций: {validator_calls})"
+            f"аномалий: {counters['anomalies']}, на проверке: {counters['review']}, "
+            f"отсеяно 404/soft-404: {counters['not_found']} "
+            f"(LLM-оценок: {counters['llm_calls']}, валидаций: {counters['validator_calls']})"
         )
 
     except Exception as exc:

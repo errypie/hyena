@@ -34,8 +34,10 @@ def warning(item: Dict[str, Any], code: str) -> None:
 
 def read_field(item: Dict[str, Any], name: str) -> Any:
     """Drop only a bad field, keeping other rows readable. Never echo the input."""
-    fallback = {} if name in ("config", "stats", "headers") else []
-    raw = item.pop(name + "_json")
+    fallback = {} if name in ("config", "stats", "headers", "request_headers", "role_evaluations") else []
+    raw = item.pop(name + "_json", None)
+    if raw is None:
+        return fallback
     try:
         value = json.loads(raw)
         if not isinstance(value, type(fallback)):
@@ -48,8 +50,10 @@ def read_field(item: Dict[str, Any], name: str) -> Any:
             )
         elif name == "stats":
             valid = all(isinstance(v, (int, float)) and math.isfinite(v) for v in value.values())
-        elif name == "headers":
+        elif name in ("headers", "request_headers"):
             valid = all(isinstance(v, str) for v in value.values())
+        elif name == "role_evaluations":
+            valid = all(isinstance(k, str) and isinstance(v, dict) for k, v in value.items())
         else:
             valid = all(isinstance(v, str) for v in value)
         if valid:
