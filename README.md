@@ -25,10 +25,11 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-*(Опционально — для интерактивного Playwright SPA-краулера, который сам кликает меню/вкладки)*:
+*(Опционально — для интерактивного Playwright SPA-краулера; скачивать Chromium **не нужно**, Hyena сама подхватит уже установленный на машине Chrome / Edge / Chromium / Яндекс.Браузер)*:
 ```bash
-cd crawler-node && npm install && npx playwright install chromium && cd ..
+cd crawler-node && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install && cd ..
 ```
+Если браузер лежит в нестандартной папке, задайте путь через переменную `HYENA_BROWSER_PATH=/путь/к/chrome` или `crawl.browser_executable_path` в YAML.
 
 ---
 

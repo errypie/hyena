@@ -78,6 +78,8 @@ class CrawlConfig(BaseModel):
     playwright_max_pages: int = 30
     playwright_click_navigation: bool = True
     playwright_max_clicks_per_page: int = 18
+    # Путь к системному Chrome/Edge/Yandex (если пусто — автопоиск системного браузера без скачивания Chromium!)
+    browser_executable_path: Optional[str] = None
 
 
 class FuzzingConfig(BaseModel):

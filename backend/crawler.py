@@ -311,6 +311,7 @@ async def _run_playwright_spa_crawler(
         "maxPages": config.crawl.playwright_max_pages,
         "clickNavigation": config.crawl.playwright_click_navigation,
         "maxClicksPerPage": config.crawl.playwright_max_clicks_per_page,
+        "browserExecutablePath": config.crawl.browser_executable_path,
         "roles": [
             {
                 "name": r.name,

@@ -3,10 +3,75 @@
  * Navigates SPA routes under configured test-role cookies/headers, clicks read-only
  * navigation menus/tabs, and records in-scope XHR/Fetch API calls and loaded JS chunks.
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from 'playwright';
 
 const SKIP_ACTION_RE =
   /(delete|remove|reset|logout|log out|sign out|exit|save|submit|create|add|confirm|pay|send|удалить|выйти|выход|сохранить|отправить|создать|сброс)/i;
+
+function findSystemBrowserPaths() {
+  const localApp = process.env.LOCALAPPDATA || '';
+  const candidates = [];
+  if (process.platform === 'win32') {
+    candidates.push(
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      path.join(localApp, 'Yandex', 'YandexBrowser', 'Application', 'browser.exe')
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Yandex.app/Contents/MacOS/Yandex'
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/yandex-browser',
+      '/snap/bin/chromium'
+    );
+  }
+  return candidates.filter((p) => p && fs.existsSync(p));
+}
+
+async function launchBrowserWithFallback(customPath) {
+  const attempts = [];
+  const envPath = customPath || process.env.HYENA_BROWSER_PATH || process.env.CHROME_PATH;
+  if (envPath) {
+    attempts.push({ label: `custom:${envPath}`, opts: { headless: true, executablePath: envPath } });
+  }
+  // 1) Try Playwright channels (uses already-installed system Chrome / Edge without downloading Chromium!)
+  attempts.push({ label: 'channel:chrome', opts: { headless: true, channel: 'chrome' } });
+  attempts.push({ label: 'channel:msedge', opts: { headless: true, channel: 'msedge' } });
+  // 2) Try explicit system browser paths (Chrome / Edge / Chromium / Yandex)
+  for (const exe of findSystemBrowserPaths()) {
+    attempts.push({ label: `system:${exe}`, opts: { headless: true, executablePath: exe } });
+  }
+  // 3) Fallback to Playwright's bundled Chromium (if downloaded)
+  attempts.push({ label: 'bundled:chromium', opts: { headless: true } });
+
+  const errors = [];
+  for (const a of attempts) {
+    try {
+      const browser = await chromium.launch(a.opts);
+      process.stderr.write(`[Playwright] Launched browser via ${a.label}\n`);
+      return browser;
+    } catch (err) {
+      errors.push(`${a.label}: ${err?.message?.split('\n')[0] || err}`);
+    }
+  }
+  throw new Error(`No usable Chromium/Chrome/Edge found. Tried:\n${errors.join('\n')}`);
+}
 
 async function readStdin() {
   const chunks = [];
@@ -25,7 +90,7 @@ async function main() {
   const clickNavigation = cfg.clickNavigation !== false;
   const maxClicksPerPage = cfg.maxClicksPerPage || 18;
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await launchBrowserWithFallback(cfg.browserExecutablePath);
   const apiRequests = [];
   const jsChunkUrls = new Set();
   const seenApi = new Set();
