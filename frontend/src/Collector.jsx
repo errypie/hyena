@@ -4,11 +4,13 @@ import { readJson } from './requests';
 
 export function Collector({ onStarted }) {
   const [status, setStatus] = useState(null);
-  const [domainInput, setDomainInput] = useState('staging.internal.local');
+  const [proxyStatus, setProxyStatus] = useState(null);
+  const [domainInput, setDomainInput] = useState('https://staging.internal.local');
   const [targetName, setTargetName] = useState('Live Proxy Scan');
   const [fuzzingEnabled, setFuzzingEnabled] = useState(true);
   const [checkIdor, setCheckIdor] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [proxyBusy, setProxyBusy] = useState(false);
   const [recordingRole, setRecordingRole] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -16,17 +18,26 @@ export function Collector({ onStarted }) {
 
   async function loadStatus() {
     try {
-      const res = await fetch('/api/collector/status');
-      if (res.ok) {
-        const data = await res.json();
+      const [sRes, pRes] = await Promise.all([
+        fetch('/api/collector/status'),
+        fetch('/api/collector/proxy/status'),
+      ]);
+      if (sRes.ok) {
+        const data = await sRes.json();
         setStatus(data);
         if (data.inferred_base_url) {
-          try {
-            const u = new URL(data.inferred_base_url);
-            setDomainInput((prev) => (prev === 'staging.internal.local' ? u.host : prev));
-          } catch {
-            // ignore
-          }
+          setDomainInput((prev) =>
+            prev === 'https://staging.internal.local' ? data.inferred_base_url : prev
+          );
+        }
+      }
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        setProxyStatus(pData);
+        if (pData.running && pData.target_origin) {
+          setDomainInput((prev) =>
+            prev === 'https://staging.internal.local' ? pData.target_origin : prev
+          );
         }
       }
     } catch {
@@ -41,6 +52,10 @@ export function Collector({ onStarted }) {
   }, []);
 
   const cleanHost = domainInput.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim() || 'target.com';
+  const normalizedTargetUrl = domainInput.trim().startsWith('http')
+    ? domainInput.trim().replace(/\/+$/, '')
+    : `https://${cleanHost}`;
+
   const mitmCommand = [
     `HYENA_HOSTS="${cleanHost}:8081"`,
     `HYENA_ROLE_PORTS="8081:admin,8082:user,8083:user_b"`,
@@ -58,6 +73,37 @@ export function Collector({ onStarted }) {
     setTimeout(() => setCopied(false), 1600);
   }
 
+  async function handleToggleBuiltinProxy() {
+    setError('');
+    setMessage('');
+    setProxyBusy(true);
+    try {
+      if (proxyStatus?.running) {
+        const res = await fetch('/api/collector/proxy/stop', { method: 'POST' });
+        await readJson(res, 'Не удалось остановить прокси');
+        setMessage('Встроенный Reverse-Proxy остановлен.');
+      } else {
+        const res = await fetch('/api/collector/proxy/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_url: normalizedTargetUrl,
+            admin_port: 8081,
+            user_port: 8082,
+            user_b_port: 8083,
+          }),
+        });
+        await readJson(res, 'Не удалось запустить встроенный прокси (проверьте, свободны ли порты 8081–8083)');
+        setMessage('Встроенный Reverse-Proxy запущен! Просто откройте ссылки ниже в своём обычном браузере.');
+      }
+      await loadStatus();
+    } catch (e) {
+      setError(e.message || 'Ошибка управления встроенным прокси');
+    } finally {
+      setProxyBusy(false);
+    }
+  }
+
   async function handleClear() {
     setError('');
     setMessage('');
@@ -67,14 +113,13 @@ export function Collector({ onStarted }) {
 
   async function handleBrowserRecord(role) {
     setError('');
-    setMessage(`Открыто окно браузера для роли «${role}». Авторизуйтесь, покликайте по разделам и закройте окно браузера.`);
+    setMessage(`Открыто изолированное окно браузера для «${role}». Авторизуйтесь, покликайте по разделам и закройте окно.`);
     setRecordingRole(role);
     try {
-      const url = domainInput.startsWith('http') ? domainInput : `https://${cleanHost}`;
       const res = await fetch('/api/collector/browser-record', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_url: url, role, max_seconds: 300 }),
+        body: JSON.stringify({ target_url: normalizedTargetUrl, role, max_seconds: 300 }),
       });
       const data = await readJson(res, 'Не удалось запустить браузер для записи');
       setMessage(`Записано для «${role}»: ${data.ingested_events} запросов${data.cookies_captured ? ', куки сохранены в память' : ''}.`);
@@ -91,7 +136,7 @@ export function Collector({ onStarted }) {
     setError('');
     setStarting(true);
     try {
-      const baseUrl = status?.inferred_base_url || (domainInput.startsWith('http') ? domainInput : `https://${cleanHost}`);
+      const baseUrl = status?.inferred_base_url || proxyStatus?.target_origin || normalizedTargetUrl;
       const res = await fetch('/api/collector/start-scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -119,8 +164,8 @@ export function Collector({ onStarted }) {
   return <>
     <header className="page-head">
       <div>
-        <h1>Сбор трафика (Reverse mitmproxy и Браузер)</h1>
-        <p>Захват реальных API, кук и ID объектов без настройки прокси и сертификатов в браузере</p>
+        <h1>Сбор трафика</h1>
+        <p>Работайте в своём обычном браузере без настройки прокси, сертификатов и DLP-блокировок</p>
       </div>
       {status?.unique_endpoints > 0 && (
         <button className="btn primary" disabled={starting} onClick={handleStartFromBuffer}>
@@ -132,36 +177,80 @@ export function Collector({ onStarted }) {
     <div className="stack">
       <section className="card detail-block stack">
         <div className="split">
-          <h3>1. Reverse-прокси mitmproxy (на базе вашего rewrite.py)</h3>
-          <button className="btn small" onClick={copyCmd}>
-            <Icon name="copy" size={16} />{copied ? 'Скопировано' : 'Копировать команду'}
+          <h3>Способ 1 (Рекомендуется): Встроенный в Hyena Reverse-Proxy в 1 клик</h3>
+          <button
+            className={'btn small ' + (proxyStatus?.running ? 'danger' : 'primary')}
+            disabled={proxyBusy}
+            onClick={handleToggleBuiltinProxy}
+          >
+            {proxyBusy
+              ? 'Подождите…'
+              : proxyStatus?.running
+              ? 'Остановить Reverse-Proxy'
+              : 'Включить Reverse-Proxy (8081–8083)'}
           </button>
         </div>
         <p className="meta">
-          Аддон переписывает ссылки и куки на <code>http://localhost:8081..8083</code> (прокси и CA в браузере не нужны!),
-          а в Hyena в фоне передаёт восстановленные <code>https://{cleanHost}/...</code> запросы, тела и живые сессии отдельно по ролям:
-          <strong> :8081 → admin</strong>, <strong>:8082 → user</strong>, <strong>:8083 → user_b (для IDOR)</strong>.
+          Никакой отдельный браузер или <code>mitmproxy</code> не запускается (политики ноутбука ничего не закроют).
+          Hyena сама поднимает порты по логике вашего <code>rewrite.txt</code> — просто откройте ссылки ниже в своём обычном рабочем браузере (разные роли — в инкогнито/разных вкладках):
         </p>
+
         <div className="form-grid">
-          <label className="field">Домен целевого стенда
-            <input value={domainInput} onChange={(e) => setDomainInput(e.target.value)} placeholder="staging.company.local" />
+          <label className="field">Адрес целевого стенда
+            <input
+              value={domainInput}
+              onChange={(e) => setDomainInput(e.target.value)}
+              placeholder="https://staging.company.local"
+            />
           </label>
           <label className="field">Название будущего скана
-            <input value={targetName} onChange={(e) => setTargetName(e.target.value)} placeholder="Live Proxy Scan" />
+            <input
+              value={targetName}
+              onChange={(e) => setTargetName(e.target.value)}
+              placeholder="Live Proxy Scan"
+            />
           </label>
         </div>
-        <pre>{mitmCommand}</pre>
 
-        <div className="split" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <span className="meta">Либо откройте видимое окно SberBrowser напрямую для ручного входа (SSO/2FA):</span>
-          <div className="actions">
-            {[['admin', 'Записать admin'], ['user', 'Записать user'], ['user_b', 'Записать user_b (IDOR)']].map(([r, label]) => (
-              <button key={r} className="btn small" disabled={Boolean(recordingRole)} onClick={() => handleBrowserRecord(r)}>
-                {recordingRole === r ? `Запись ${r}…` : label}
-              </button>
-            ))}
+        {proxyStatus?.running && (
+          <div className="actions" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <span className="pill pill-ok">Проксирует → {proxyStatus.target_origin}</span>
+            <a className="btn small" href="http://localhost:8081" target="_blank" rel="noreferrer">
+              Открыть localhost:8081 (admin)
+            </a>
+            <a className="btn small" href="http://localhost:8082" target="_blank" rel="noreferrer">
+              Открыть localhost:8082 (user)
+            </a>
+            <a className="btn small" href="http://localhost:8083" target="_blank" rel="noreferrer">
+              Открыть localhost:8083 (user_b · IDOR)
+            </a>
           </div>
-        </div>
+        )}
+
+        <details>
+          <summary>Альтернативы: внешний mitmdump или отдельное окно Playwright-браузера</summary>
+          <div className="stack" style={{ marginTop: 10 }}>
+            <div className="split">
+              <span className="meta">Команда для внешнего <code>mitmdump</code> (если нужен multi-host SSO):</span>
+              <button className="btn small" onClick={copyCmd}>
+                <Icon name="copy" size={16} />{copied ? 'Скопировано' : 'Копировать команду'}
+              </button>
+            </div>
+            <pre>{mitmCommand}</pre>
+
+            <div className="split" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="meta">Изолированное окно SberBrowser (<code>launchPersistentContext</code>):</span>
+              <div className="actions">
+                {[['admin', 'Записать admin'], ['user', 'Записать user'], ['user_b', 'Записать user_b']].map(([r, label]) => (
+                  <button key={r} className="btn small" disabled={Boolean(recordingRole)} onClick={() => handleBrowserRecord(r)}>
+                    {recordingRole === r ? `Запись ${r}…` : label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </details>
+
         {message && <p className="ok">{message}</p>}
         {error && <p className="danger" role="alert">{error}</p>}
       </section>
@@ -186,7 +275,7 @@ export function Collector({ onStarted }) {
 
         {!status || status.unique_endpoints === 0 ? (
           <Empty icon="code" title="Буфер пока пуст">
-            <p>Запустите команду <code>mitmdump</code> выше и откройте <code>http://localhost:8081</code> (admin), <code>:8082</code> (user) и <code>:8083</code> (user_b).</p>
+            <p>Нажмите «Включить Reverse-Proxy (8081–8083)» выше и откройте <code>http://localhost:8081</code> в своём обычном браузере.</p>
           </Empty>
         ) : (
           <>

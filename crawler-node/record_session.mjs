@@ -1,10 +1,11 @@
 /**
  * Interactive Visible Browser Session Recorder for Hyena.
- * Opens a real visible SberBrowser / Chrome window so the analyst can log in (SSO/2FA)
- * and click through business workflows under a chosen role (admin / user / user_b).
- * Captures all XHR/Fetch calls, JSON responses, and cookies until the browser window is closed.
+ * Uses launchPersistentContext with an isolated temp profile (prevents existing desktop
+ * SberBrowser/Chrome instance from stealing the window and exiting immediately!)
+ * and waits until ALL tabs stay closed for 2.5s (preventing startup tab redirects from killing the browser!).
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 
@@ -43,10 +44,18 @@ function findSystemBrowserPaths() {
   return candidates.filter((p) => p && fs.existsSync(p));
 }
 
-async function launchVisibleBrowser(customPath) {
+async function launchIsolatedPersistentContext(userDataDir, customPath) {
   const baseOpts = {
     headless: false,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    ignoreHTTPSErrors: true,
+    viewport: null,
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--new-window',
+    ],
   };
   const attempts = [];
   const envPath = customPath || process.env.HYENA_BROWSER_PATH || process.env.CHROME_PATH;
@@ -60,14 +69,17 @@ async function launchVisibleBrowser(customPath) {
   attempts.push({ label: 'channel:msedge', opts: { ...baseOpts, channel: 'msedge' } });
   attempts.push({ label: 'bundled:chromium', opts: { ...baseOpts } });
 
+  const errors = [];
   for (const a of attempts) {
     try {
-      return await chromium.launch(a.opts);
-    } catch {
-      // try next
+      const ctx = await chromium.launchPersistentContext(userDataDir, a.opts);
+      process.stderr.write(`[Recorder] Opened persistent browser via ${a.label}\n`);
+      return ctx;
+    } catch (err) {
+      errors.push(`${a.label}: ${err?.message?.split('\n')[0] || err}`);
     }
   }
-  throw new Error('Не найден установленный SberBrowser / Chrome / Edge для открытия окна записи.');
+  throw new Error(`Не удалось открыть изолированное окно браузера:\n${errors.join('\n')}`);
 }
 
 async function readStdin() {
@@ -85,16 +97,25 @@ async function main() {
   const maxSeconds = cfg.maxSeconds || 300;
   const parsedTarget = new URL(targetUrl);
 
-  const browser = await launchVisibleBrowser(cfg.browserExecutablePath);
+  const tmpProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), `hyena_rec_${roleName}_`));
   const events = [];
   let latestAuthHeaders = {};
+  let latestCookieHeader = '';
 
+  let context;
   try {
-    const context = await browser.newContext({
-      ignoreHTTPSErrors: true,
-      viewport: null,
-    });
-    const page = await context.newPage();
+    context = await launchIsolatedPersistentContext(tmpProfileDir, cfg.browserExecutablePath);
+
+    const refreshCookiesSnapshot = async () => {
+      try {
+        const cookies = await context.cookies([parsedTarget.origin]);
+        if (cookies && cookies.length > 0) {
+          latestCookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+        }
+      } catch {
+        // ignore if closing
+      }
+    };
 
     const attachPageListeners = (p) => {
       p.on('response', async (resp) => {
@@ -138,44 +159,57 @@ async function main() {
             response_content_type: resp.headers()['content-type'] || '',
             response_preview: respPreview,
           });
+          await refreshCookiesSnapshot();
         } catch {
           // ignore
         }
       });
     };
 
-    attachPageListeners(page);
+    for (const existingPage of context.pages()) {
+      attachPageListeners(existingPage);
+    }
     context.on('page', attachPageListeners);
 
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    const firstPage = context.pages()[0] || (await context.newPage());
+    await firstPage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
 
-    // Wait until user closes the browser page/window (or timeout expires)
-    await Promise.race([
-      new Promise((resolve) => page.on('close', resolve)),
-      new Promise((resolve) => context.on('close', resolve)),
-      new Promise((resolve) => setTimeout(resolve, maxSeconds * 1000)),
-    ]);
+    // Poll until ALL pages in context stay closed for 2.5 seconds (so startup tab swaps never kill the window!)
+    const deadline = Date.now() + maxSeconds * 1000;
+    let emptySince = 0;
+    let contextClosed = false;
+    context.on('close', () => {
+      contextClosed = true;
+    });
 
-    // Grab final cookies from browser context before closing
-    let cookieHeader = '';
-    try {
-      const cookies = await context.cookies([parsedTarget.origin]);
-      cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-    } catch {
-      cookieHeader = '';
+    while (!contextClosed && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      await refreshCookiesSnapshot();
+      const openPages = context.pages().filter((p) => !p.isClosed());
+      if (openPages.length === 0) {
+        if (!emptySince) emptySince = Date.now();
+        else if (Date.now() - emptySince >= 2500) break;
+      } else {
+        emptySince = 0;
+      }
     }
 
     process.stdout.write(
       JSON.stringify({
         role: roleName,
         baseUrl: parsedTarget.origin,
-        cookieHeader,
+        cookieHeader: latestCookieHeader,
         authHeaders: latestAuthHeaders,
         events,
       })
     );
   } finally {
-    await browser.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
+    try {
+      fs.rmSync(tmpProfileDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 

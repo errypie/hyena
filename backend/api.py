@@ -20,6 +20,7 @@ from .config import AppConfig, LLMConfig, RoleConfig, TargetConfig, TLSConfig, l
 from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite, probe_all_llm_services
 from .rbac_engine import run_scan_pipeline
+from .reverse_proxy import BuiltinReverseProxyManager
 from .storage import Storage
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -27,6 +28,7 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 storage: Optional[Storage] = None
 live_collector = LiveTrafficCollector()
+reverse_proxy = BuiltinReverseProxyManager(live_collector)
 _running_tasks: Dict[str, asyncio.Task] = {}
 _stopping: Dict[str, str] = {}
 # Retry only the terminal status write, never the work itself.
@@ -68,6 +70,7 @@ async def lifespan(_app):
     try:
         yield
     finally:
+        await reverse_proxy.stop()
         tasks = list(_running_tasks.items())
         for scan_id, task in tasks:
             if not task.done() and scan_id not in _stopping:
@@ -137,6 +140,16 @@ class BrowserRecordRequest(BaseModel):
     target_url: str
     role: str = "admin"
     max_seconds: int = 300
+
+
+class BuiltinProxyStartRequest(BaseModel):
+    target_url: str
+    admin_port: int = 8081
+    user_port: int = 8082
+    user_b_port: int = 8083
+    ca_cert_path: Optional[str] = None
+    client_cert_path: Optional[str] = None
+    client_key_path: Optional[str] = None
 
 
 class CollectorStartScanRequest(BaseModel):
@@ -289,6 +302,42 @@ async def collector_status() -> Dict[str, Any]:
 async def collector_clear() -> Dict[str, str]:
     live_collector.reset()
     return {"status": "cleared"}
+
+
+@app.get("/api/collector/proxy/status")
+async def collector_proxy_status() -> Dict[str, Any]:
+    return reverse_proxy.status()
+
+
+@app.post("/api/collector/proxy/start")
+async def collector_proxy_start(req: BuiltinProxyStartRequest) -> Dict[str, Any]:
+    url = req.target_url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "CONFIG_INVALID")
+    ports = {
+        "admin": int(req.admin_port),
+        "user": int(req.user_port),
+        "user_b": int(req.user_b_port),
+    }
+    if len(set(ports.values())) != 3 or any(p < 1024 or p > 65535 for p in ports.values()):
+        raise HTTPException(400, "CONFIG_INVALID")
+    try:
+        return await reverse_proxy.start(
+            target_url=url,
+            role_ports=ports,
+            ca_cert_path=req.ca_cert_path,
+            client_cert_path=req.client_cert_path,
+            client_key_path=req.client_key_path,
+        )
+    except ValueError:
+        raise HTTPException(400, "CONFIG_INVALID") from None
+    except Exception:
+        raise HTTPException(503, "SERVICE_UNAVAILABLE") from None
+
+
+@app.post("/api/collector/proxy/stop")
+async def collector_proxy_stop() -> Dict[str, Any]:
+    return await reverse_proxy.stop()
 
 
 @app.post("/api/collector/browser-record")

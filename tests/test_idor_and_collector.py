@@ -15,6 +15,7 @@ from backend import api
 from backend.collector import LiveTrafficCollector
 from backend.config import AppConfig, LLMConfig, ReplayConfig, RoleConfig, TargetConfig
 from backend.rbac_engine import run_scan_pipeline
+from backend.reverse_proxy import BuiltinReverseProxyManager
 from backend.storage import Storage
 
 
@@ -86,6 +87,47 @@ class CollectorAndIdorTests(unittest.IsolatedAsyncioTestCase):
 
             client.post("/api/collector/clear")
             self.assertEqual(client.get("/api/collector/status").json()["unique_endpoints"], 0)
+
+    async def test_builtin_reverse_proxy_rewrites_and_records_by_role_port(self):
+        import httpx
+
+        upstream = FastAPI()
+
+        @upstream.get("/portal")
+        async def portal():
+            resp = JSONResponse({"api_link": "http://127.0.0.1:18896/api/v1/orders/501"})
+            resp.headers["Set-Cookie"] = "sid=LIVE_ADMIN_COOKIE; Domain=127.0.0.1; Secure; SameSite=None; Path=/"
+            return resp
+
+        srv = uvicorn.Server(uvicorn.Config(upstream, host="127.0.0.1", port=18896, log_level="error"))
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        await asyncio.sleep(0.35)
+
+        coll = LiveTrafficCollector()
+        mgr = BuiltinReverseProxyManager(coll)
+        try:
+            st = await mgr.start("http://127.0.0.1:18896", role_ports={"admin": 18081, "user": 18082})
+            self.assertTrue(st["running"])
+
+            async with httpx.AsyncClient(trust_env=False) as hc:
+                r = await hc.get("http://127.0.0.1:18081/portal", headers={"Cookie": "sid=ADMIN_SENT"})
+                self.assertEqual(r.status_code, 200)
+                # Upstream link rewritten to localhost:18081!
+                self.assertIn("http://localhost:18081/api/v1/orders/501", r.text)
+                # Set-Cookie stripped of Domain and Secure!
+                sc = r.headers.get("set-cookie", "")
+                self.assertNotIn("Domain=", sc)
+                self.assertNotIn("Secure", sc)
+                self.assertIn("SameSite=Lax", sc)
+
+            snap = coll.export_for_scan()
+            self.assertEqual(len(snap["endpoints"]), 1)
+            self.assertEqual(snap["endpoints"][0]["sample_url"], "http://127.0.0.1:18896/portal")
+            self.assertIn("ADMIN_SENT", snap["roles_auth"]["admin"]["cookie_header"])
+        finally:
+            await mgr.stop()
+            srv.should_exit = True
 
     async def test_horizontal_idor_detects_real_leak_and_ignores_self_echo_trap(self):
         target = FastAPI()
