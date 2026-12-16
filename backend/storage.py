@@ -1,9 +1,16 @@
 import json
+import os
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .diagnostics import ACTIVE, MESSAGES, STATUS_CODES, read_field, report_row_state, scan_record, warning
+from .report_privacy import (
+    report_command, report_error, report_headers, report_log, report_text, report_url, role_metadata,
+)
 
 
 def _utc_now() -> str:
@@ -19,15 +26,26 @@ class Storage:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    @contextmanager
+    def _connect(self, *, create=False):
+        # The SQLite connection context commits or rolls back but does not close.
+        uri = self.db_path.resolve().as_uri() + ("?mode=rwc" if create else "?mode=rw")
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
+
+    def check_database(self) -> None:
+        # mode=rw prevents a health check from creating a missing database.
+        uri = self.db_path.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            for table in ("scans", "scan_logs", "endpoints", "role_responses", "assessments", "human_decisions"):
+                conn.execute(f"SELECT id FROM {table} LIMIT 1").fetchone()
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect(create=True) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS scans (
@@ -35,6 +53,7 @@ class Storage:
                     target_name TEXT NOT NULL,
                     base_url TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    owner_pid INTEGER,
                     phase TEXT NOT NULL,
                     progress INTEGER NOT NULL DEFAULT 0,
                     config_json TEXT NOT NULL,
@@ -124,6 +143,11 @@ class Storage:
                 );
                 """
             )
+            conn.execute("BEGIN IMMEDIATE")
+            if "owner_pid" not in {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}:
+                conn.execute("ALTER TABLE scans ADD COLUMN owner_pid INTEGER")
+            conn.execute("CREATE INDEX IF NOT EXISTS scan_log_history ON scan_logs(scan_id, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS scan_history ON scans(created_at DESC, id DESC)")
             # Safe migration for existing databases created before sample_body support
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(endpoints)").fetchall()}
             if "sample_body" not in cols:
@@ -133,6 +157,41 @@ class Storage:
 
     # ---------------- Scans & Logs ----------------
 
+    def recover_interrupted(self) -> int:
+        """Local SQLite deployment. Never relaunch work or interrupt a live owner."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute("SELECT id, owner_pid FROM scans WHERE status IN (?, ?)", ACTIVE).fetchall()
+            count = 0
+            for row in pending:
+                pid = row["owner_pid"]
+                if isinstance(pid, int) and 0 < pid < 2**31:
+                    if os.name != "posix":
+                        continue
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        continue
+                    else:
+                        continue
+                conn.execute(
+                    "UPDATE scans SET status='interrupted', phase='interrupted', error=?, updated_at=? WHERE id=?",
+                    (MESSAGES["TASK_INTERRUPTED"], _utc_now(), row["id"]),
+                )
+                count += 1
+            return count
+
+    def finish_active(self, scan_id: str, status: str) -> None:
+        """A callback must not overwrite an already committed terminal result."""
+        code = STATUS_CODES[status]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE scans SET status=?, phase=?, error=?, updated_at=? WHERE id=? AND status IN (?, ?)",
+                (status, status, MESSAGES[code], _utc_now(), scan_id, *ACTIVE),
+            )
+
     def create_scan(
         self, scan_id: str, target_name: str, base_url: str, config_dict: Dict[str, Any]
     ) -> None:
@@ -140,10 +199,10 @@ class Storage:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO scans (id, target_name, base_url, status, phase, progress, config_json, stats_json, created_at, updated_at)
-                VALUES (?, ?, ?, 'queued', 'initializing', 0, ?, '{}', ?, ?)
+                INSERT INTO scans (id, owner_pid, target_name, base_url, status, phase, progress, config_json, stats_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'queued', 'initializing', 0, ?, '{}', ?, ?)
                 """,
-                (scan_id, target_name, base_url, json.dumps(config_dict, ensure_ascii=False), now, now),
+                (scan_id, os.getpid(), target_name, base_url, json.dumps(role_metadata(config_dict), ensure_ascii=False), now, now),
             )
 
     def update_scan(
@@ -170,45 +229,62 @@ class Storage:
         if stats is not None:
             fields.append("stats_json = ?")
             values.append(json.dumps(stats, ensure_ascii=False))
-        if error is not None:
+        if status in STATUS_CODES or status == "completed" or error is not None:
             fields.append("error = ?")
-            values.append(error)
+            values.append(MESSAGES.get(STATUS_CODES.get(status)) if status else report_text(error))
         values.append(scan_id)
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE scans SET {', '.join(fields)} WHERE id = ?", values)
+            if status == "completed":
+                # Status and completeness become visible in the same transaction.
+                snapshot = self._matrix(conn, scan_id, summary_only=True)
+                if snapshot["scan"] and snapshot["scan"]["status"] == "partial":
+                    conn.execute(
+                        "UPDATE scans SET status='partial', error=? WHERE id=?",
+                        (MESSAGES["RESULT_INCOMPLETE"], scan_id),
+                    )
 
     def add_log(self, scan_id: str, message: str, level: str = "INFO") -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO scan_logs (scan_id, level, message, created_at) VALUES (?, ?, ?, ?)",
-                (scan_id, level, message, _utc_now()),
+                (scan_id, level, report_log(message, level), _utc_now()),
             )
 
-    def list_scans(self) -> List[Dict[str, Any]]:
+    def history(self, limit: Optional[int] = None, offset: int = 0, query: str = "") -> Dict[str, Any]:
+        where = ""
+        params = []
+        if query.strip():
+            where = " WHERE instr(casefold(target_name), ?) OR instr(casefold(base_url), ?)"
+            params = [query.strip().casefold()] * 2
         with self._lock, self._connect() as conn:
+            conn.create_function("casefold", 1, str.casefold)
+            conn.execute("BEGIN")
+            total = conn.execute("SELECT COUNT(*) FROM scans" + where, params).fetchone()[0]
             rows = conn.execute(
-                "SELECT id, target_name, base_url, status, phase, progress, stats_json, error, created_at, updated_at FROM scans ORDER BY created_at DESC"
+                "SELECT id, target_name, base_url, status, phase, progress, stats_json, error, created_at, updated_at "
+                "FROM scans" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, limit if limit is not None else -1, offset),
             ).fetchall()
-        result = []
-        for r in rows:
-            item = dict(r)
-            item["stats"] = json.loads(item.pop("stats_json") or "{}")
-            result.append(item)
-        return result
+        return {"scans": [scan_record(dict(r)) for r in rows], "total": total, "offset": offset, "limit": limit}
+
+    def list_scans(self) -> List[Dict[str, Any]]:
+        return self.history()["scans"]
 
     def get_scan(self, scan_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
-            if not row:
-                return None
-            logs = conn.execute(
-                "SELECT level, message, created_at FROM scan_logs WHERE scan_id = ? ORDER BY id DESC LIMIT 120",
-                (scan_id,),
-            ).fetchall()
-        data = dict(row)
-        data["config"] = json.loads(data.pop("config_json") or "{}")
-        data["stats"] = json.loads(data.pop("stats_json") or "{}")
-        data["logs"] = [dict(l) for l in reversed(logs)]
+            return self._scan(conn, scan_id)
+
+    def _scan(self, conn, scan_id):
+        row = conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
+        if not row:
+            return None
+        logs = conn.execute(
+            "SELECT level, message, created_at FROM scan_logs WHERE scan_id = ? ORDER BY id DESC LIMIT 120",
+            (scan_id,),
+        ).fetchall()
+        data = scan_record(dict(row))
+        data["logs"] = [dict(log, message=report_log(log["message"], log["level"])) for log in reversed(logs)]
         return data
 
     # ---------------- Endpoints & Responses ----------------
@@ -233,9 +309,9 @@ class Storage:
                 (scan_id, method, normalized_path),
             ).fetchone()
             if existing:
-                roles = set(json.loads(existing["discovered_by_roles_json"] or "[]"))
+                roles = set(read_field(dict(existing), "discovered_by_roles"))
                 roles.add(discovered_by_role)
-                merged_tags = sorted(set(json.loads(existing["tags_json"] or "[]")) | set(tags))
+                merged_tags = sorted(set(read_field(dict(existing), "tags")) | set(tags))
                 sources = set(existing["discovery_source"].split(","))
                 sources.add(discovery_source)
                 new_body = existing["sample_body"] or sample_body
@@ -281,8 +357,8 @@ class Storage:
         out = []
         for r in rows:
             item = dict(r)
-            item["discovered_by_roles"] = json.loads(item.pop("discovered_by_roles_json") or "[]")
-            item["tags"] = json.loads(item.pop("tags_json") or "[]")
+            item["discovered_by_roles"] = read_field(item, "discovered_by_roles")
+            item["tags"] = read_field(item, "tags")
             out.append(item)
         return out
 
@@ -317,13 +393,13 @@ class Storage:
                     resp.get("content_type"),
                     resp.get("body_size", 0),
                     resp.get("body_hash"),
-                    resp.get("body_preview"),
+                    report_text(resp.get("body_preview")),
                     resp.get("json_schema_summary"),
-                    resp.get("redirect_location"),
-                    json.dumps(resp.get("headers", {}), ensure_ascii=False),
+                    report_url(resp.get("redirect_location")),
+                    json.dumps(report_headers(resp.get("headers") or {}), ensure_ascii=False),
                     resp.get("elapsed_ms", 0),
-                    resp.get("error"),
-                    resp.get("curl_command"),
+                    report_error(resp.get("error")),
+                    report_command(resp.get("curl_command")),
                 ),
             )
 
@@ -394,31 +470,44 @@ class Storage:
             )
 
     def get_matrix(self, scan_id: str) -> Dict[str, Any]:
-        scan = self.get_scan(scan_id)
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
+            return self._matrix(conn, scan_id)
+
+    def _matrix(self, conn, scan_id, *, summary_only=False):
+        scan = self._scan(conn, scan_id)
         if not scan:
             return {"scan": None, "roles": [], "rows": []}
 
         base_url = scan["base_url"].rstrip("/")
-        with self._lock, self._connect() as conn:
-            endpoints = conn.execute(
-                "SELECT * FROM endpoints WHERE scan_id = ? ORDER BY normalized_path ASC, method ASC",
-                (scan_id,),
-            ).fetchall()
-            responses = conn.execute(
-                "SELECT * FROM role_responses WHERE scan_id = ?", (scan_id,)
-            ).fetchall()
-            assessments = conn.execute(
-                "SELECT * FROM assessments WHERE scan_id = ?", (scan_id,)
-            ).fetchall()
-            decisions = conn.execute(
-                "SELECT * FROM human_decisions WHERE base_url = ?", (base_url,)
-            ).fetchall()
-
+        # Do not materialize body previews or credentials when finalizing a status.
+        ep_cols = "id, method, normalized_path, discovered_by_roles_json, tags_json" if summary_only else "*"
+        rr_cols = "endpoint_id, role_name, privilege_level, headers_json, status_code, error" if summary_only else "*"
+        assessment_cols = "endpoint_id, affected_roles_json, deterministic_flags_json" if summary_only else "*"
+        endpoints = conn.execute(
+            f"SELECT {ep_cols} FROM endpoints WHERE scan_id = ? ORDER BY normalized_path ASC, method ASC",
+            (scan_id,),
+        ).fetchall()
+        responses = conn.execute(
+            f"SELECT {rr_cols} FROM role_responses WHERE scan_id = ?", (scan_id,)
+        ).fetchall()
+        assessments = conn.execute(
+            f"SELECT {assessment_cols} FROM assessments WHERE scan_id = ?", (scan_id,)
+        ).fetchall()
+        decisions = [] if summary_only else conn.execute(
+            "SELECT * FROM human_decisions WHERE base_url = ?", (base_url,)
+        ).fetchall()
         resp_by_ep: Dict[int, Dict[str, Any]] = {}
         role_meta: Dict[str, int] = {}
         for r in responses:
             item = dict(r)
-            item["headers"] = json.loads(item.pop("headers_json") or "{}")
+            # Apply the same policy to rows saved by older versions.
+            item["headers"] = report_headers(read_field(item, "headers"))
+            if not summary_only:
+                item["curl_command"] = report_command(item["curl_command"])
+                item["redirect_location"] = report_url(item["redirect_location"])
+                item["body_preview"] = report_text(item["body_preview"])
+            item["error"] = report_error(item["error"])
             resp_by_ep.setdefault(item["endpoint_id"], {})[item["role_name"]] = item
             role_meta[item["role_name"]] = item["privilege_level"]
 
@@ -434,23 +523,43 @@ class Storage:
         assess_by_ep: Dict[int, Dict[str, Any]] = {}
         for a in assessments:
             item = dict(a)
-            item["affected_roles"] = json.loads(item.pop("affected_roles_json") or "[]")
-            item["deterministic_flags"] = json.loads(item.pop("deterministic_flags_json") or "[]")
+            item["affected_roles"] = read_field(item, "affected_roles")
+            item["deterministic_flags"] = read_field(item, "deterministic_flags")
             assess_by_ep[item["endpoint_id"]] = item
 
         dec_by_key = {
             (d["method"], d["normalized_path"]): dict(d) for d in decisions
         }
 
+        config_damaged = bool(scan.get("config_damaged"))
         rows = []
         for ep in endpoints:
             ep_dict = dict(ep)
-            ep_dict["discovered_by_roles"] = json.loads(ep_dict.pop("discovered_by_roles_json") or "[]")
-            ep_dict["tags"] = json.loads(ep_dict.pop("tags_json") or "[]")
+            # Sample fields are shared by the route, not a per-role HTTP transcript.
+            if not summary_only:
+                ep_dict["sample_url"] = report_url(ep_dict["sample_url"])
+                ep_dict["sample_body"] = report_text(ep_dict["sample_body"])
+            ep_dict["discovered_by_roles"] = read_field(ep_dict, "discovered_by_roles")
+            ep_dict["tags"] = read_field(ep_dict, "tags")
             ep_dict["responses"] = resp_by_ep.get(ep_dict["id"], {})
             ep_dict["assessment"] = assess_by_ep.get(ep_dict["id"])
             ep_dict["human_decision"] = dec_by_key.get((ep_dict["method"], ep_dict["normalized_path"]))
-            rows.append(ep_dict)
+            ep_dict["result_code"] = report_row_state(ep_dict, ordered_roles, config_damaged)
+            if ep_dict.get("warnings"):
+                warning(scan, "DATA_CORRUPTED")
+            if ep_dict["result_code"]:
+                warning(scan, "RESULT_INCOMPLETE")
+            if not summary_only:
+                rows.append(ep_dict)
+
+        if scan["status"] == "completed" and conn.execute(
+            "SELECT 1 FROM scan_logs WHERE scan_id=? AND level='ERROR' LIMIT 1", (scan_id,)
+        ).fetchone():
+            warning(scan, "RESULT_INCOMPLETE")
+        if scan["status"] == "completed" and scan.get("warnings"):
+            scan.update(status="partial", error_code="RESULT_INCOMPLETE", error=MESSAGES["RESULT_INCOMPLETE"])
+            for key in ("anomalies_found", "needs_review"):
+                scan["stats"].pop(key, None)
 
         return {
             "scan": {
@@ -462,6 +571,8 @@ class Storage:
                 "progress": scan["progress"],
                 "stats": scan["stats"],
                 "error": scan["error"],
+                "error_code": scan["error_code"],
+                "warnings": scan.get("warnings", []),
                 "created_at": scan["created_at"],
                 "updated_at": scan["updated_at"],
                 "logs": scan["logs"],

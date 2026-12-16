@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Dialog, Empty, Icon, NewScanButton, Progress, ScanStatus, Search, when } from './ui';
 import { Guide } from './Workspace';
+import { isActive, readJson } from './requests';
 
 const VERDICT_META = {
   VULNERABLE_BFLA: { label: 'Права администратора · BFLA', cls: 'pill-danger' },
@@ -66,7 +67,8 @@ function ResponseCode({ response }) {
   return <span className={'mono http ' + statusPillClass(code, error)}>{error || !code ? 'Нет ответа' : 'HTTP ' + code}</span>;
 }
 
-function Verdict({ assessment }) {
+function Verdict({ assessment, incomplete }) {
+  if (incomplete) return <span className="pill pill-warn">Недостаточно данных</span>;
   const vm = VERDICT_META[assessment?.verdict] || { label: assessment?.verdict || 'Нет оценки', cls: 'pill-muted' };
   return <>
     <span className={'pill ' + vm.cls}>{vm.label}</span>
@@ -94,7 +96,7 @@ function MatrixRow({ row, roles, onSelect }) {
         {response && !response.error && <span className="meta">{response.body_size} Б</span>}
       </td>;
     })}
-    <td><span className="mobile-label">Оценка</span><Verdict assessment={row.assessment} /></td>
+    <td><span className="mobile-label">Оценка</span><Verdict assessment={row.assessment} incomplete={row.result_code} /></td>
     <td><span className="mobile-label">Решение</span>
       {decision ? <span className={'pill ' + decision.cls}>{decision.label}</span> : <span className="muted">Не разобрано</span>}
     </td>
@@ -102,7 +104,29 @@ function MatrixRow({ row, roles, onSelect }) {
   </tr>;
 }
 
-export function Matrix({ scan, stats, roles, filteredRows, filterMode, setFilterMode, searchText, setSearchText,
+function CancelButton({ scan, onRefresh }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  async function cancel() {
+    if (!window.confirm('Остановить задачу? Уже сохранённые результаты останутся в истории.')) return;
+    setPending(true);
+    setError('');
+    try {
+      const response = await fetch('/api/scans/' + scan.id + '/cancel', { method: 'POST' });
+      await readJson(response, 'Не удалось отменить задачу');
+      onRefresh();
+    } catch (e) {
+      setError(e.message);
+      setPending(false);
+    }
+  }
+  return <div className="actions">
+    {error && <span role="alert" className="danger">{error}</span>}
+    <button className="btn small danger" onClick={cancel} disabled={pending}>{pending ? 'Остановка…' : 'Отменить задачу'}</button>
+  </div>;
+}
+
+export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode, setFilterMode, searchText, setSearchText,
   onSelect, onNew }) {
   const [guide, setGuide] = useState(false);
   return <>
@@ -112,16 +136,21 @@ export function Matrix({ scan, stats, roles, filteredRows, filterMode, setFilter
       <NewScanButton onClick={onNew} />
     </header>
     {scan.status !== 'completed' && <section className="card run-status">
-      <div className="split"><span>{scan.phase}</span><strong>{scan.progress}%</strong></div>
-      <Progress value={scan.progress} />
-      {scan.error && <p className="danger">{scan.error}</p>}
+      {isActive(scan) && <>
+        <div className="split"><span>{scan.phase} · {scan.progress}%</span><CancelButton scan={scan} onRefresh={onRefresh} /></div>
+        <Progress value={scan.progress} />
+      </>}
+      {scan.error && <p className={scan.status === 'failed' ? 'danger' : 'warn'}>{scan.error} {scan.error_code && '(' + scan.error_code + ')'}</p>}
+      {scan.warnings?.includes('DATA_CORRUPTED') && <p className="warn">Повреждённые поля пропущены (DATA_CORRUPTED).</p>}
     </section>}
     <Summary stats={stats} />
+    {stats.incomplete > 0 && <p className="meta incomplete-note">Маршрутов без достоверной оценки — {stats.incomplete}. Они не входят в счётчики автоматических оценок.</p>}
     <div className="split map-head">
       <div className="inline"><h2>Карта API</h2>
         <button className="icon-btn" onClick={() => setGuide(true)} aria-label="Как читать карту"><Icon name="help" size={18} /></button>
       </div>
       <div className="inline">
+        {!isActive(scan) && <button className="icon-btn" onClick={onRefresh} aria-label="Обновить карту"><Icon name="refresh" size={16} /></button>}
         {['markdown', 'json'].map(format => <a key={format} className="btn small" href={'/api/scans/' + scan.id + '/export?format=' + format} target="_blank" rel="noreferrer">
           <Icon name="download" size={16} />{format === 'json' ? 'JSON' : 'Markdown'}
         </a>)}
@@ -157,14 +186,71 @@ export function Matrix({ scan, stats, roles, filteredRows, filterMode, setFilter
 
 export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote, handleSaveDecision, copiedKey, copyCurl }) {
   const a = row.assessment;
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  async function save(key) {
+    setSaving(true);
+    setSaveError('');
+    setSaved(false);
+    try {
+      await handleSaveDecision(key);
+      setSaved(true);
+    } catch (e) {
+      setSaveError(e.message || 'Не удалось сохранить решение');
+    } finally {
+      setSaving(false);
+    }
+  }
   return <Dialog title="Детали маршрута" onClose={onClose} variant="drawer">
     <div className="dialog-content stack">
-      <div className="route-title"><Method method={row.method} /><strong className="mono">{row.sample_url || row.normalized_path}</strong></div>
-      {row.sample_body && <section>
-        <h3>Тело запроса · {row.sample_content_type || 'raw'}</h3>
-        <pre>{row.sample_body}</pre>
-      </section>}
-      {a && <section className="card detail-block">
+      <section className="sample">
+        <h3>Общий пример запроса</h3>
+        <div className="route-title"><Method method={row.method} /><strong className="mono">{row.sample_url || row.normalized_path}</strong></div>
+        <p className="meta">Для маршрута сохранён один пример. Точные запросы отдельных ролей не записаны.</p>
+        {row.sample_body && <details>
+          <summary>Тело примера {row.sample_content_type && ' · ' + row.sample_content_type}</summary>
+          <pre>{row.sample_body}</pre>
+        </details>}
+      </section>
+      <section>
+        <h3>Ответы по ролям</h3>
+        <p className="muted">HTTP-статус присылает сервер. Даже при HTTP 200 в теле может быть сообщение «Страница не найдена».</p>
+        <div className="responses">
+          {roles.map(role => {
+            const rr = row.responses?.[role.name];
+            return <article key={role.name} className="card detail-block">
+              <div className="split">
+                <strong>{role.name} <span className="muted">({role.privilege_level})</span></strong>
+                <ResponseCode response={rr} />
+              </div>
+              {!rr ? <p className="muted">Ответ для этой роли не сохранён.</p>
+                : rr.error ? <pre className="danger">{rr.error}</pre>
+                : <>
+                  <p className="meta">{[
+                    rr.content_type,
+                    Number.isFinite(rr.body_size) && rr.body_size + ' Б',
+                    Number.isFinite(rr.elapsed_ms) && rr.elapsed_ms + ' мс',
+                  ].filter(Boolean).join(' · ')}</p>
+                  {rr.status_code === 401 && <p className="warn">Сервер не подтвердил аутентификацию. По этому ответу нельзя судить о правах роли или причине отказа во входе.</p>}
+                  {rr.redirect_location && <p className="muted">Location: {rr.redirect_location}</p>}
+                  {rr.json_schema_summary && <p className="muted">Схема JSON · {rr.json_schema_summary}</p>}
+                  {rr.body_preview ? <>
+                    <p className="meta">Сохранённый фрагмент ответа</p>
+                    <pre>{rr.body_preview}</pre>
+                  </> : <p className="muted">{rr.body_size === 0 ? 'Пустое тело ответа' : 'Фрагмент ответа недоступен'}</p>}
+                </>}
+              {rr?.curl_command && <button className="btn small" onClick={() => copyCurl(role.name, rr.curl_command)}>
+                <Icon name="copy" size={16} />{copiedKey === role.name ? 'Скопировано' : 'Копировать curl'}
+              </button>}
+            </article>;
+          })}
+        </div>
+      </section>
+      {row.result_code ? <section className="card detail-block warn">
+        Недостаточно данных для достоверной оценки (RESULT_INCOMPLETE).
+        {row.warnings?.includes('DATA_CORRUPTED') && <p>Часть данных повреждена.</p>}
+      </section> : a && <section className="card detail-block">
         <Verdict assessment={a} />
         <p>{a.llm_explanation}</p>
         {a.llm_evidence && <p className="muted">Основание оценки — {a.llm_evidence}</p>}
@@ -173,38 +259,18 @@ export function RowDetails({ row, roles, onClose, decisionNote, setDecisionNote,
       <section>
         <h3>Решение аналитика</h3>
         <input aria-label="Комментарий аналитика" placeholder="Комментарий к решению" value={decisionNote}
-          onChange={e => setDecisionNote(e.target.value)} />
+          disabled={saving} onChange={e => { setSaved(false); setDecisionNote(e.target.value); }} />
         <div className="actions decisions">
           {['confirmed_bug', 'expected_ok', 'false_positive'].map(key => (
             <button key={key} className={'btn small ' + HUMAN_META[key].cls}
-              aria-pressed={row.human_decision?.decision === key} onClick={() => handleSaveDecision(key)}>
+              aria-pressed={row.human_decision?.decision === key} disabled={saving} onClick={() => save(key)}>
               {key === 'confirmed_bug' ? 'Подтвердить баг' : HUMAN_META[key].label}
             </button>
           ))}
         </div>
-      </section>
-      <section>
-        <h3>Ответы по ролям</h3>
-        <p className="muted">HTTP-статус присылает сервер. Даже при HTTP 200 в теле может быть сообщение «Страница не найдена».</p>
-        <div className="responses">
-          {roles.map(r => {
-            const rr = row.responses?.[r.name];
-            if (!rr) return null;
-            return <article key={r.name} className="card detail-block">
-              <div className="split"><strong>{r.name} <span className="muted">({r.privilege_level})</span></strong>
-                <span><ResponseCode response={rr} />{!rr.error && <span className="muted"> · {rr.body_size} Б · {rr.elapsed_ms} мс</span>}</span>
-              </div>
-              {rr.error ? <pre className="danger">{rr.error}</pre> : <>
-                {rr.redirect_location && <p className="muted">Location: {rr.redirect_location}</p>}
-                {rr.json_schema_summary && <p className="muted">Схема JSON · {rr.json_schema_summary}</p>}
-                <pre>{rr.body_preview || 'Пустое тело ответа'}</pre>
-              </>}
-              {rr.curl_command && <button className="btn small" onClick={() => copyCurl(r.name, rr.curl_command)}>
-                <Icon name="copy" size={16} />{copiedKey === r.name ? 'Скопировано' : 'Копировать curl'}
-              </button>}
-            </article>;
-          })}
-        </div>
+        {saving && <p className="meta" role="status">Сохранение…</p>}
+        {saved && <p className="ok save-message" role="status">Решение сохранено</p>}
+        {saveError && <p className="danger save-message" role="alert">{saveError}</p>}
       </section>
     </div>
   </Dialog>;

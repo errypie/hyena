@@ -67,7 +67,8 @@ export function when(value) {
 export function ScanStatus({ scan, compact = false }) {
   const [label, tone] = ({
     completed: ['Завершён', 'ok'], failed: ['Ошибка', 'danger'],
-    queued: ['В очереди', 'warn'], running: ['В работе', 'info'],
+    partial: ['Неполные данные', 'warn'], cancelled: ['Отменён', 'muted'],
+    interrupted: ['Прерван', 'warn'], queued: ['В очереди', 'warn'], running: ['В работе', 'info'],
   })[scan.status] || [scan.status, 'muted'];
   return <span className="status" title={label}>
     <i className={'dot ' + tone} />{!compact && label}

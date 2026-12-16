@@ -4,6 +4,7 @@ import { Workspace, History, Journal, Welcome } from './Workspace';
 import { Matrix, RowDetails } from './Matrix';
 import ScanDialog from './ScanDialog';
 import { Empty, Icon } from './ui';
+import { historyPage, isActive, readJson } from './requests';
 
 function currentPage() {
   const route = window.location.hash.slice(1);
@@ -54,6 +55,7 @@ export default function App() {
     setFilterMode('all');
     setSearchText('');
     setMatrixError('');
+    if (id === selectedScanId) setMatrixRevision(n => n + 1);
     if (showMap) window.location.hash = 'map';
     window.scrollTo(0, 0);
   }
@@ -97,44 +99,20 @@ export default function App() {
   const [decisionNote, setDecisionNote] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
   const [llmStatus, setLlmStatus] = useState(null);
+  const [databaseStatus, setDatabaseStatus] = useState(null);
+  const [matrixRevision, setMatrixRevision] = useState(0);
+  const [recentRevision, setRecentRevision] = useState(0);
 
   async function probeLlm() {
     setLlmStatus(null);
+    setDatabaseStatus(null);
+    fetch('/api/health').then(res => res.json()).then(data => setDatabaseStatus(data.database === 'ok'))
+      .catch(() => setDatabaseStatus(false));
     try {
       const res = await fetch('/api/llm/probe');
       setLlmStatus(res.ok ? await res.json() : { ready: false });
     } catch {
       setLlmStatus({ ready: false });
-    }
-  }
-
-  async function fetchScans(signal) {
-    try {
-      const res = await fetch('/api/scans', { signal });
-      if (!res.ok) throw new Error();
-      const data = await res.json();
-      if (signal?.aborted) return;
-      setScans(data.scans || []);
-      setSelectedScanId(id => id || data.scans?.[0]?.id || null);
-      setLoadError('');
-    } catch {
-      if (!signal?.aborted) setLoadError('Не удалось загрузить список сканов');
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }
-
-  async function fetchMatrix(scanId, signal) {
-    try {
-      const res = await fetch(`/api/scans/${scanId}/matrix`, { signal });
-      if (!res.ok) throw new Error();
-      const data = await res.json();
-      if (!data.scan) throw new Error();
-      if (signal?.aborted) return;
-      setMatrix(data);
-      setMatrixError('');
-    } catch {
-      if (!signal?.aborted) setMatrixError('Не удалось загрузить карту API');
     }
   }
 
@@ -152,25 +130,51 @@ export default function App() {
     probeLlm();
   }, []);
 
+  // Schedule the next poll only after the previous request has settled.
   useEffect(() => {
     const controller = new AbortController();
-    fetchScans(controller.signal);
-    return () => controller.abort();
-  }, [retry]);
+    const { signal } = controller;
+    let timer;
+    async function recent() {
+      try {
+        const { scans: items } = await historyPage(signal, 6);
+        if (signal.aborted) return;
+        setScans(items);
+        setSelectedScanId(id => id || items[0]?.id || null);
+        setLoadError('');
+        if (items.some(isActive)) timer = setTimeout(recent, 2500);
+      } catch (e) {
+        if (!signal.aborted) setLoadError(e.message || 'Не удалось загрузить список сканов');
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }
+    recent();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [retry, recentRevision]);
 
+  const viewingHistory = page === 'history';
   useEffect(() => {
-    if (!selectedScanId) return;
+    if (!selectedScanId || viewingHistory) return;
     const controller = new AbortController();
-    fetchMatrix(selectedScanId, controller.signal);
-    const interval = setInterval(() => {
-      fetchScans(controller.signal);
-      fetchMatrix(selectedScanId, controller.signal);
-    }, 2500);
-    return () => {
-      controller.abort();
-      clearInterval(interval);
-    };
-  }, [selectedScanId, retry]);
+    const { signal } = controller;
+    let timer;
+    async function load() {
+      try {
+        const res = await fetch('/api/scans/' + selectedScanId + '/matrix', { signal });
+        const data = await readJson(res, 'Не удалось загрузить карту API');
+        if (signal.aborted) return;
+        if (data.scan?.id !== selectedScanId) throw new Error('Не удалось загрузить карту API');
+        setMatrix(data);
+        setMatrixError('');
+        if (isActive(data.scan)) timer = setTimeout(load, 2500);
+      } catch (e) {
+        if (!signal.aborted) setMatrixError(e.message || 'Не удалось загрузить карту API');
+      }
+    }
+    load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [selectedScanId, retry, matrixRevision, viewingHistory]);
 
   const scan = matrix?.scan?.id === selectedScanId ? matrix.scan : null;
   const rows = scan ? matrix.rows : [];
@@ -181,19 +185,21 @@ export default function App() {
     let review = 0;
     let safe = 0;
     let triaged = 0;
+    let incomplete = 0;
     for (const r of rows) {
+      if (r.human_decision) triaged++;
+      if (r.result_code) { incomplete++; continue; }
       const v = r.assessment?.verdict;
       if (v === 'VULNERABLE_BFLA' || v === 'VULNERABLE_UNAUTH' || v === 'POTENTIAL_IDOR') anomalies++;
       else if (v === 'SUSPICIOUS_REVIEW') review++;
       else if (v === 'OK_PROTECTED' || v === 'OK_PUBLIC') safe++;
-      if (r.human_decision) triaged++;
     }
-    return { total: rows.length, anomalies, review, safe, triaged };
+    return { total: rows.length, anomalies, review, safe, triaged, incomplete };
   }, [rows]);
 
   const filteredRows = useMemo(() => {
     return rows.filter((r) => {
-      const v = r.assessment?.verdict || '';
+      const v = r.result_code ? '' : r.assessment?.verdict || '';
       if (filterMode === 'anomalies' && !['VULNERABLE_BFLA', 'VULNERABLE_UNAUTH', 'POTENTIAL_IDOR'].includes(v)) {
         return false;
       }
@@ -418,7 +424,7 @@ export default function App() {
         setLaunchError(data.detail || 'Ошибка запуска сканирования');
       } else {
         setShowNewModal(false);
-        await fetchScans();
+        setRecentRevision(n => n + 1);
         selectScan(data.scan_id);
       }
     } catch (e) {
@@ -430,7 +436,7 @@ export default function App() {
 
   async function handleSaveDecision(decision) {
     if (!selectedRow || !selectedScanId) return;
-    await fetch(`/api/scans/${selectedScanId}/decisions`, {
+    const res = await fetch(`/api/scans/${selectedScanId}/decisions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -441,7 +447,9 @@ export default function App() {
         note: decisionNote,
       }),
     });
-    await fetchMatrix(selectedScanId);
+    const result = await readJson(res, 'Не удалось сохранить решение');
+    if (result.status !== 'saved') throw new Error('Сервер не подтвердил сохранение');
+    setMatrixRevision(n => n + 1);
   }
 
   function copyCurl(key, text) {
@@ -463,20 +471,20 @@ export default function App() {
 
   return (
     <Workspace page={page} scans={scans} selectedId={selectedScanId} onSelect={selectScan}
-      status={llmStatus} probe={probeLlm}>
+      status={llmStatus} database={databaseStatus} probe={probeLlm}>
       {error && !unavailable && <div role="alert" className="card notice split">
         <span>{error}. Показаны последние доступные данные.</span>{refresh}
       </div>}
       {unavailable ? <Empty title={error} icon="pulse"><p>Проверьте соединение с сервером Hyena.</p>{refresh}</Empty>
         : loading || (page !== 'history' && selectedScanId && !scan) ?
           <div className="card skeleton" role="status" aria-label="Загрузка" />
-        : page === 'history' ? <History scans={scans} onSelect={selectScan} onNew={openNew} />
+        : page === 'history' ? <History onSelect={selectScan} onNew={openNew} />
         : page === 'log' ? <Journal scans={scans} scan={scan} onSelect={id => selectScan(id, false)} />
         : !scan ? <Welcome onNew={openNew} />
-        : <Matrix scan={scan} stats={stats} roles={roles} filteredRows={filteredRows}
+        : <Matrix key={scan.id} onRefresh={() => setMatrixRevision(n => n + 1)} scan={scan} stats={stats} roles={roles} filteredRows={filteredRows}
             filterMode={filterMode} setFilterMode={setFilterMode} searchText={searchText} setSearchText={setSearchText}
             onSelect={setSelectedRowId} onNew={openNew} />}
-      {selectedRow && <RowDetails row={selectedRow} roles={roles} onClose={() => setSelectedRowId(null)}
+      {selectedRow && <RowDetails key={selectedRow.id} row={selectedRow} roles={roles} onClose={() => setSelectedRowId(null)}
         decisionNote={decisionNote} setDecisionNote={setDecisionNote} handleSaveDecision={handleSaveDecision}
         copiedKey={copiedKey} copyCurl={copyCurl} />}
       {showNewModal && <ScanDialog tab={modalTab} onTab={setModalTab} onClose={() => setShowNewModal(false)}

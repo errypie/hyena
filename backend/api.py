@@ -1,15 +1,20 @@
 import asyncio
 import json
+import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .diagnostics import MESSAGES
 from .config import AppConfig, LLMConfig, load_config_from_yaml_str
 from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite
@@ -19,7 +24,59 @@ from .storage import Storage
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
+storage: Optional[Storage] = None
+_running_tasks: Dict[str, asyncio.Task] = {}
+_stopping: Dict[str, str] = {}
+# Retry only the terminal status write, never the work itself.
+_pending_finishes: Dict[str, str] = {}
+
+
+def get_store() -> Storage:
+    global storage
+    if storage is None:
+        candidate = Storage(str(BASE_DIR / "data" / "hyena.db"))
+        candidate.recover_interrupted()
+        storage = candidate
+    for scan_id, status in list(_pending_finishes.items()):
+        storage.finish_active(scan_id, status)
+        _pending_finishes.pop(scan_id, None)
+    return storage
+
+
+def task_done(scan_id, task, store):
+    _running_tasks.pop(scan_id, None)
+    reason = _stopping.pop(scan_id, None)
+    # Consume escaped exceptions even when the pipeline failed before its own try block.
+    if not task.cancelled():
+        task.exception()
+    status = reason or "failed"
+    try:
+        store.finish_active(scan_id, status)
+    except (sqlite3.Error, OSError):
+        _pending_finishes[scan_id] = status
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    try:
+        get_store()
+    except (OSError, sqlite3.Error):
+        # Keep the diagnostic endpoint available if the database cannot open.
+        pass
+    try:
+        yield
+    finally:
+        tasks = list(_running_tasks.items())
+        for scan_id, task in tasks:
+            if not task.done() and scan_id not in _stopping:
+                _stopping[scan_id] = "interrupted"
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*(t for _, t in tasks), return_exceptions=True)
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Hyena — API Discovery & RBAC Matrix Auditor",
     description="Multi-Role API Discovery, Contextual Fuzzing & Admin vs User Access Control Matrix (with gigacode-serve LLM integration)",
     version="0.1.0",
@@ -32,8 +89,33 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-storage = Storage(str(BASE_DIR / "data" / "hyena.db"))
-_running_tasks: Dict[str, asyncio.Task] = {}
+
+def api_error(http_status, code, **extra):
+    return JSONResponse(status_code=http_status, content={"code": code, "detail": MESSAGES[code], **extra})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_failure(_request, exc):
+    code = exc.detail if isinstance(exc.detail, str) and exc.detail in MESSAGES else (
+        "NOT_FOUND" if exc.status_code == 404 else "CONFIG_INVALID"
+    )
+    return api_error(exc.status_code, code)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_failure(_request, _exc):
+    return api_error(422, "CONFIG_INVALID")
+
+
+@app.exception_handler(sqlite3.Error)
+@app.exception_handler(OSError)
+async def database_failure(_request, _exc):
+    return api_error(503, "DATABASE_UNAVAILABLE")
+
+
+@app.exception_handler(Exception)
+async def unexpected_failure(_request, _exc):
+    return api_error(500, "INTERNAL_ERROR")
 
 
 class StartScanRequest(BaseModel):
@@ -58,8 +140,13 @@ class HumanDecisionRequest(BaseModel):
 
 
 @app.get("/api/health")
-async def health() -> Dict[str, Any]:
-    return {"status": "ok", "active_scans": len([t for t in _running_tasks.values() if not t.done()])}
+async def health():
+    active = sum(not task.done() for task in _running_tasks.values())
+    try:
+        await asyncio.to_thread(get_store().check_database)
+    except (sqlite3.Error, OSError):
+        return api_error(503, "DATABASE_UNAVAILABLE", status="error", database="error", active_scans=active)
+    return {"status": "ok", "database": "ok", "active_scans": active}
 
 
 @app.get("/api/llm/probe")
@@ -67,11 +154,17 @@ async def probe_llm(
     base_url: str = Query("http://127.0.0.1:8765/proxy/v1"),
     api_key: str = Query("local"),
 ) -> Dict[str, Any]:
-    suite = LLMAgentSuite(LLMConfig(enabled=True, base_url=base_url, api_key=api_key))
     try:
-        return await suite.initialize()
-    finally:
-        await suite.close()
+        suite = LLMAgentSuite(LLMConfig(enabled=True, base_url=base_url, api_key=api_key))
+        try:
+            result = await suite.initialize()
+            if result.get("ready") and result.get("models"):
+                return result
+        finally:
+            await suite.close()
+    except Exception:
+        pass
+    return {"ready": False, "code": "SERVICE_UNAVAILABLE", "detail": MESSAGES["SERVICE_UNAVAILABLE"]}
 
 
 @app.get("/api/config/default")
@@ -87,8 +180,12 @@ async def get_default_config() -> Dict[str, str]:
 
 
 @app.get("/api/scans")
-async def list_scans() -> Dict[str, Any]:
-    return {"scans": storage.list_scans()}
+async def list_scans(
+    limit: Optional[int] = Query(None, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    q: str = Query("", max_length=256),
+) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_store().history, limit, offset, q)
 
 
 @app.post("/api/har/inspect")
@@ -106,8 +203,8 @@ async def inspect_har(req: InspectHarRequest) -> Dict[str, Any]:
             "extracted_headers": parsed["extracted_headers"],
             "js_hints_count": len(parsed["js_hints"]),
         }
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Некорректный HAR-файл: {exc}")
+    except Exception:
+        raise HTTPException(400, "CONFIG_INVALID") from None
 
 
 @app.post("/api/scans")
@@ -119,11 +216,11 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
             cfg = AppConfig.model_validate(req.config)
         else:
             raise ValueError("Передайте config_yaml или config")
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Ошибка валидации конфигурации: {exc}")
+    except Exception:
+        raise HTTPException(400, "CONFIG_INVALID") from None
 
     if not cfg.roles:
-        raise HTTPException(status_code=400, detail="В конфиге должна быть указана хотя бы одна роль")
+        raise HTTPException(400, "CONFIG_INVALID") from None
 
     parsed_har_uploads: Dict[str, Dict[str, Any]] = {}
     if req.har_uploads:
@@ -132,42 +229,59 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
                 continue
             try:
                 parsed_har_uploads[role_name] = json.loads(har_text)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Ошибка парсинга HAR для роли '{role_name}': {exc}")
+            except Exception:
+                raise HTTPException(400, "CONFIG_INVALID") from None
 
     scan_id = uuid.uuid4().hex[:12]
-    storage.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
+    store = get_store()
+    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
 
-    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, storage, har_uploads=parsed_har_uploads))
+    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, store, har_uploads=parsed_har_uploads))
     _running_tasks[scan_id] = task
-    task.add_done_callback(lambda _t, sid=scan_id: _running_tasks.pop(sid, None))
+    task.add_done_callback(lambda done: task_done(scan_id, done, store))
 
     return {"scan_id": scan_id, "status": "queued"}
 
 
+@app.post("/api/scans/{scan_id}/cancel")
+async def cancel_scan(scan_id: str):
+    task = _running_tasks.get(scan_id)
+    if not task or task.done():
+        record = get_store().get_scan(scan_id)
+        if not record:
+            raise HTTPException(404, "NOT_FOUND")
+        if record["status"] == "cancelled":
+            return {"status": "cancelled"}
+        raise HTTPException(409, "TASK_INACTIVE")
+    if scan_id not in _stopping:
+        _stopping[scan_id] = "cancelled"
+        task.cancel()
+    return JSONResponse(status_code=202, content={"status": "cancelling"})
+
+
 @app.get("/api/scans/{scan_id}/matrix")
 async def get_scan_matrix(scan_id: str) -> Dict[str, Any]:
-    data = storage.get_matrix(scan_id)
+    data = await asyncio.to_thread(get_store().get_matrix, scan_id)
     if not data["scan"]:
-        raise HTTPException(status_code=404, detail="Скан не найден")
+        raise HTTPException(404, "NOT_FOUND")
     return data
 
 
 @app.post("/api/scans/{scan_id}/decisions")
 async def save_decision(scan_id: str, req: HumanDecisionRequest) -> Dict[str, str]:
-    scan = storage.get_scan(scan_id)
+    store = get_store()
+    scan = store.get_scan(scan_id)
     if not scan:
-        raise HTTPException(status_code=404, detail="Скан не найден")
+        raise HTTPException(404, "NOT_FOUND")
     if req.decision not in ("confirmed_bug", "expected_ok", "false_positive", "ignore"):
-        raise HTTPException(status_code=400, detail="Недопустимое значение decision")
-    storage.set_human_decision(
-        scan["base_url"],
-        req.method,
-        req.normalized_path,
-        req.decision,
-        req.expected_min_role,
-        req.note,
-    )
+        raise HTTPException(400, "CONFIG_INVALID") from None
+    try:
+        store.set_human_decision(
+            scan["base_url"], req.method, req.normalized_path, req.decision,
+            req.expected_min_role, req.note,
+        )
+    except (sqlite3.Error, OSError):
+        raise HTTPException(503, "SAVE_FAILED") from None
     return {"status": "saved"}
 
 
@@ -175,10 +289,12 @@ async def save_decision(scan_id: str, req: HumanDecisionRequest) -> Dict[str, st
 async def export_report(
     scan_id: str, fmt: str = Query("markdown", alias="format")
 ) -> Any:
-    data = storage.get_matrix(scan_id)
+    data = await asyncio.to_thread(get_store().get_matrix, scan_id)
     if not data["scan"]:
-        raise HTTPException(status_code=404, detail="Скан не найден")
+        raise HTTPException(404, "NOT_FOUND")
 
+    if fmt not in ("markdown", "json"):
+        raise HTTPException(400, "CONFIG_INVALID")
     if fmt == "json":
         return data
 
@@ -205,18 +321,23 @@ async def export_report(
                 cells.append("ERR")
             else:
                 cells.append(f"`{rr.get('status_code')}` ({rr.get('body_size', 0)}B)")
-        a = row.get("assessment") or {}
+        incomplete = bool(row.get("result_code"))
+        a = {} if incomplete else row.get("assessment") or {}
+        verdict = row.get("result_code") or a.get("verdict", "N/A")
+        if a.get("severity"):
+            verdict += f" ({a['severity']})"
+        confidence = "—" if incomplete else f"{int(float(a.get('confidence', 0)) * 100)}%"
         hd = row.get("human_decision") or {}
         lines.append(
             f"| `{row['method']}` | `{row['normalized_path']}` | "
             + " | ".join(cells)
-            + f" | **{a.get('verdict', 'N/A')}** ({a.get('severity', '')}) | "
-            + f"{int(float(a.get('confidence', 0)) * 100)}% | `{hd.get('decision', 'pending')}` |"
+            + f" | **{verdict}** | "
+            + f"{confidence} | `{hd.get('decision', 'pending')}` |"
         )
 
     flagged = [
         r for r in data["rows"]
-        if (r.get("assessment") or {}).get("verdict") in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR")
+        if not r.get("result_code") and (r.get("assessment") or {}).get("verdict") in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR")
     ]
     if flagged:
         lines.extend(["", "## Flagged Access Control Findings", ""])
@@ -246,7 +367,9 @@ if FRONTEND_DIST.exists():
     async def serve_spa(full_path: str) -> Any:
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not found")
-        candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.exists() and candidate.is_file():
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if not candidate.is_relative_to(FRONTEND_DIST.resolve()):
+            raise HTTPException(404, "NOT_FOUND")
+        if full_path and candidate.is_file():
             return FileResponse(str(candidate))
         return FileResponse(str(FRONTEND_DIST / "index.html"))

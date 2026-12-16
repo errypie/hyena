@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { historyPage, isActive } from './requests';
 import { Dialog, Empty, Icon, NewScanButton, Progress, ScanStatus, Search, when } from './ui';
 import mapImage from './map.svg';
 
@@ -20,7 +21,7 @@ function Brand() {
   return <a className="brand" href="#map"><img src="/hyena.svg" width="32" height="32" alt="" />Hyena</a>;
 }
 
-function Connection({ status, probe }) {
+function Connection({ status, probe, database }) {
   const [open, setOpen] = useState(false);
   const label = !status ? 'Проверка…' : status.ready ? 'Подключён' : 'Недоступен';
   const dot = <i className={'dot ' + (!status ? 'muted' : status.ready ? 'ok' : 'danger')} />;
@@ -31,22 +32,25 @@ function Connection({ status, probe }) {
       </span>
       <Icon name="right" size={16} />
     </button>
-    {open && <Dialog title="Подключение к GigaCode" onClose={() => setOpen(false)}>
+    {open && <Dialog title="Состояние сервисов" onClose={() => setOpen(false)}>
       <div className="dialog-content stack">
-        <p className="inline">{dot}{label}</p>
+        <div className="split"><strong>SQLite</strong>
+          <span className={database === false ? 'danger' : 'muted'}>{database === null ? 'Проверка…' : database ? 'Доступна' : 'Нет связи'}</span>
+        </div>
+        <div className="split"><strong>GigaCode</strong><span className="inline">{dot}{label}</span></div>
         <p className="mono muted">127.0.0.1:8765</p>
         {status?.ready && <dl className="pair-list">
           <dt>Быстрая модель</dt><dd>{status.fast_model || '—'}</dd>
           <dt>Модель анализа</dt><dd>{status.reasoning_model || '—'}</dd>
         </dl>}
-        {status && !status.ready && <p className="muted">Нет связи с локальным сервисом. Сохранённые результаты по-прежнему можно просматривать.</p>}
+        {status && !status.ready && <p className="muted">Список моделей недоступен. Состояние хранилища проверяется отдельно.</p>}
         <button className="btn" onClick={probe} disabled={!status}><Icon name="refresh" size={17} />Проверить снова</button>
       </div>
     </Dialog>}
   </>;
 }
 
-export function Workspace({ page, scans, selectedId, onSelect, status, probe, children }) {
+export function Workspace({ page, scans, selectedId, onSelect, status, probe, database, children }) {
   return <div className="layout">
     <aside className="sidebar">
       <Brand />
@@ -61,10 +65,10 @@ export function Workspace({ page, scans, selectedId, onSelect, status, probe, ch
           </button>
         ))}
       </section>}
-      <Connection status={status} probe={probe} />
+      <Connection database={database} status={status} probe={probe} />
     </aside>
     <div className="content">
-      <header className="mobile"><Brand /><Connection status={status} probe={probe} /></header>
+      <header className="mobile"><Brand /><Connection database={database} status={status} probe={probe} /></header>
       <main>{children}</main>
       <div className="tab-bar"><Navigation page={page} /></div>
     </div>
@@ -105,18 +109,48 @@ export function Welcome({ onNew }) {
   </>;
 }
 
-export function History({ scans, onSelect, onNew }) {
+const PAGE_SIZE = 12;
+
+export function History({ onSelect, onNew }) {
   const [query, setQuery] = useState('');
-  const matching = scans.filter(s => [s.target_name, s.base_url].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const [offset, setOffset] = useState(0);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError('');
+    setResult(null);
+    async function load() {
+      try {
+        const data = await historyPage(signal, PAGE_SIZE, offset, query);
+        if (signal.aborted) return;
+        setResult(data);
+        if (data.scans.some(isActive)) timer = setTimeout(load, 2500);
+      } catch (e) {
+        if (!signal.aborted) setError(e.message);
+      }
+    }
+    let timer = setTimeout(load, query ? 250 : 0);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [offset, query, retry]);
+  const matching = result?.scans || [];
+  const total = result?.total ?? matching.length;
+  const search = text => { setOffset(0); setQuery(text); };
   return <>
     <header className="page-head">
-      <div><h1>История сканов</h1><p>Всего запусков — {scans.length}</p></div><NewScanButton onClick={onNew} />
+      <div><h1>История сканов</h1><p>{query ? 'Найдено' : 'Всего запусков'} — {result ? total : '…'}</p></div>
+      <NewScanButton onClick={onNew} />
     </header>
-    {!!scans.length && <div className="toolbar">
-      <Search label="Название или адрес проекта" value={query} onChange={setQuery} />
-    </div>}
-    {!scans.length ? <Empty title="Сканов пока нет"><p>Здесь появятся запуски по всем проектам.</p></Empty>
-      : !matching.length ? <Empty title="Ничего не найдено" icon="search"><button className="btn" onClick={() => setQuery('')}>Очистить поиск</button></Empty>
+    <div className="toolbar">
+      <Search label="Название или адрес проекта" value={query} onChange={search} />
+      <button className="btn small" onClick={() => setRetry(n => n + 1)}><Icon name="refresh" size={16} />Обновить</button>
+    </div>
+    {error ? <Empty title={error} icon="pulse"><button className="btn" onClick={() => setRetry(n => n + 1)}>Повторить</button></Empty>
+      : !result ? <div className="card skeleton" role="status" aria-label="Загрузка" />
+      : !matching.length && !query ? <Empty title="Сканов пока нет"><p>Здесь появятся запуски по всем проектам.</p></Empty>
+      : !matching.length ? <Empty title="Ничего не найдено" icon="search"><button className="btn" onClick={() => search('')}>Очистить поиск</button></Empty>
       : <div className="history">{matching.map(s => (
         <button key={s.id} className="card history-item" onClick={() => onSelect(s.id)}>
           <span className="split"><strong className="truncate">{s.target_name}</strong><ScanStatus scan={s} /></span>
@@ -128,16 +162,22 @@ export function History({ scans, onSelect, onNew }) {
             <Icon name="right" size={16} /></span>
         </button>
       ))}</div>}
+    {!error && total > PAGE_SIZE && <div className="split pagination">
+      <button className="btn small" disabled={!offset} onClick={() => setOffset(offset - PAGE_SIZE)}>Назад</button>
+      <span className="muted">{offset + 1}–{offset + matching.length} из {total}</span>
+      <button className="btn small" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>Далее</button>
+    </div>}
   </>;
 }
 
 export function Journal({ scans, scan, onSelect }) {
   const logs = scan?.logs || [];
+  const options = scan && !scans.some(s => s.id === scan.id) ? [scan, ...scans] : scans;
   return <>
     <header className="page-head">
       <div><h1>Журнал</h1><p>События выбранного скана · {logs.length}</p></div>
       {scans.length > 0 && <select aria-label="Скан" value={scan?.id || ''} onChange={e => onSelect(e.target.value)}>
-        {scans.map(s => <option key={s.id} value={s.id}>{s.target_name} · {when(s.created_at)}</option>)}
+        {options.map(s => <option key={s.id} value={s.id}>{s.target_name} · {when(s.created_at)}</option>)}
       </select>}
     </header>
     {logs.length ? <ol className="card logs">{logs.map((l, i) => <li key={i}>
