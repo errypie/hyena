@@ -59,6 +59,8 @@ class Storage:
                     method TEXT NOT NULL,
                     normalized_path TEXT NOT NULL,
                     sample_url TEXT NOT NULL,
+                    sample_body TEXT,
+                    sample_content_type TEXT,
                     discovery_source TEXT NOT NULL,
                     discovered_by_roles_json TEXT NOT NULL DEFAULT '[]',
                     tags_json TEXT NOT NULL DEFAULT '[]',
@@ -122,6 +124,12 @@ class Storage:
                 );
                 """
             )
+            # Safe migration for existing databases created before sample_body support
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(endpoints)").fetchall()}
+            if "sample_body" not in cols:
+                conn.execute("ALTER TABLE endpoints ADD COLUMN sample_body TEXT")
+            if "sample_content_type" not in cols:
+                conn.execute("ALTER TABLE endpoints ADD COLUMN sample_content_type TEXT")
 
     # ---------------- Scans & Logs ----------------
 
@@ -214,12 +222,14 @@ class Storage:
         discovery_source: str,
         discovered_by_role: str,
         tags: Optional[List[str]] = None,
+        sample_body: Optional[str] = None,
+        sample_content_type: Optional[str] = None,
     ) -> int:
         method = method.upper()
         tags = tags or []
         with self._lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, discovered_by_roles_json, tags_json, discovery_source FROM endpoints WHERE scan_id = ? AND method = ? AND normalized_path = ?",
+                "SELECT id, discovered_by_roles_json, tags_json, discovery_source, sample_body, sample_content_type FROM endpoints WHERE scan_id = ? AND method = ? AND normalized_path = ?",
                 (scan_id, method, normalized_path),
             ).fetchone()
             if existing:
@@ -228,26 +238,32 @@ class Storage:
                 merged_tags = sorted(set(json.loads(existing["tags_json"] or "[]")) | set(tags))
                 sources = set(existing["discovery_source"].split(","))
                 sources.add(discovery_source)
+                new_body = existing["sample_body"] or sample_body
+                new_ct = existing["sample_content_type"] or sample_content_type
                 conn.execute(
-                    "UPDATE endpoints SET discovered_by_roles_json = ?, tags_json = ?, discovery_source = ? WHERE id = ?",
+                    "UPDATE endpoints SET discovered_by_roles_json = ?, tags_json = ?, discovery_source = ?, sample_body = ?, sample_content_type = ? WHERE id = ?",
                     (
                         json.dumps(sorted(roles), ensure_ascii=False),
                         json.dumps(merged_tags, ensure_ascii=False),
                         ",".join(sorted(sources)),
+                        new_body,
+                        new_ct,
                         existing["id"],
                     ),
                 )
                 return int(existing["id"])
             cur = conn.execute(
                 """
-                INSERT INTO endpoints (scan_id, method, normalized_path, sample_url, discovery_source, discovered_by_roles_json, tags_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO endpoints (scan_id, method, normalized_path, sample_url, sample_body, sample_content_type, discovery_source, discovered_by_roles_json, tags_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     scan_id,
                     method,
                     normalized_path,
                     sample_url,
+                    sample_body,
+                    sample_content_type,
                     discovery_source,
                     json.dumps([discovered_by_role], ensure_ascii=False),
                     json.dumps(sorted(set(tags)), ensure_ascii=False),

@@ -17,17 +17,37 @@ INT_RE = re.compile(r"^\d+$")
 HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{24,64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-# Extract API-like relative routes from JS bundles (quoted strings starting with /)
+# Extract API-like relative routes from JS bundles (broad SPA + REST + GraphQL coverage)
 JS_ROUTE_RE = re.compile(
-    r"""["'`](\/(?:api|v\d+|admin|internal|auth|graphql|users?|orders?|reports?|settings?|config|billing|audit|debug|health|metrics|account|profile|roles?|permissions?)[a-zA-Z0-9_\-\/\.{}\$:]*)["'`]""",
+    r"""["'`](\/(?:api|rest|svc|service|services|backend|gateway|bff|v\d+|admin|internal|manage|management|portal|console|auth|oauth|sso|graphql|users?|orders?|reports?|settings?|config|billing|payments?|invoices?|audit|logs?|debug|health|metrics|account|profile|roles?|permissions?|projects?|tasks?|tickets?|files?|documents?|export|import|search|notifications?|webhooks?|tokens?|keys?)[a-zA-Z0-9_\-\/\.{}\$:]*)["'`]""",
     re.IGNORECASE,
 )
 
-# Extract fetch/axios calls with relative paths
+# Extract fetch/axios/http-client calls with relative paths
 JS_FETCH_RE = re.compile(
-    r"""(?:fetch|axios\.(?:get|post|put|patch|delete))\(\s*["'`](\/[a-zA-Z0-9_\-\/\.{}\$:]+)["'`]""",
+    r"""(?:fetch|(?:axios|http|api|client|\$http)\.(?:get|post|put|patch|delete|request))\(\s*["'`](\/[a-zA-Z0-9_\-\/\.{}\$:]+)["'`]""",
     re.IGNORECASE,
 )
+
+# Extract React/Vue/Angular router path definitions: path: "/admin/users" or url: "/api/..."
+JS_ROUTER_PROP_RE = re.compile(
+    r"""(?:path|url|endpoint|route|uri)\s*:\s*["'`](\/[a-zA-Z0-9_\-\/\.{}\$:]{2,140})["'`]""",
+    re.IGNORECASE,
+)
+
+# Extract lazy JS chunk references from Webpack / Vite / Rollup bundles
+JS_CHUNK_URL_RE = re.compile(
+    r"""["'`]((?:\.?\.?\/)?(?:[a-zA-Z0-9_\-\/]*\/)?[a-zA-Z0-9_\-\.]+\.(?:m?js))["'`]""",
+    re.IGNORECASE,
+)
+
+# Webpack chunk map pattern: { 123: "a1b2c3d4" } + ".chunk.js"
+WEBPACK_CHUNK_HASH_RE = re.compile(
+    r"""["']?([a-zA-Z0-9_\-]+)["']?\s*:\s*["']([0-9a-f]{6,20})["']""",
+    re.IGNORECASE,
+)
+
+NOISE_ROUTE_PREFIXES = ("/node_modules", "/webpack", "/@vite", "/__vite", "/src/", "/assets/", "/static/", "/fonts/", "/images/", "/img/", "/icons/")
 
 ADMIN_HINTS = ("admin", "internal", "manage", "staff", "superuser", "audit", "debug", "config", "system", "metrics", "roles", "permissions", "export")
 
@@ -85,16 +105,45 @@ def clean_sample_url(base_url: str, href: str) -> Optional[str]:
 
 def extract_routes_from_js(js_text: str) -> List[str]:
     found: Set[str] = set()
-    for regex in (JS_ROUTE_RE, JS_FETCH_RE):
+    for regex in (JS_ROUTE_RE, JS_FETCH_RE, JS_ROUTER_PROP_RE):
         for match in regex.findall(js_text):
             cleaned = match.split("?", 1)[0].strip()
-            if len(cleaned) < 2 or len(cleaned) > 180:
+            if len(cleaned) < 2 or len(cleaned) > 160:
+                continue
+            if cleaned.startswith("//") or any(cleaned.lower().startswith(p) for p in NOISE_ROUTE_PREFIXES):
                 continue
             if is_static_asset(cleaned) or is_js_file(cleaned):
                 continue
-            # Replace JS template interpolation `${id}` with `1` for concrete probe URL
+            if any(bad in cleaned for bad in (" ", "\n", "\t", "\\", "<", ">", "*", "..")):
+                continue
             found.add(cleaned)
     return sorted(found)
+
+
+def extract_js_chunk_refs(js_text: str, source_js_url: str, base_url: str) -> List[str]:
+    """
+    Extract referenced lazy-loaded JS chunks (Vite assets/*.js, Webpack chunks/*.js, dynamic imports)
+    relative to the current JS file URL or site base URL.
+    """
+    urls: Set[str] = set()
+    for ref in JS_CHUNK_URL_RE.findall(js_text):
+        ref = ref.strip()
+        if not ref or ref.startswith(("http://", "https://", "//", "data:")):
+            continue
+        if len(ref) > 180 or "node_modules" in ref or ".test." in ref or ".spec." in ref:
+            continue
+        if ref.startswith("/"):
+            urls.add(urljoin(base_url + "/", ref.lstrip("/")))
+        else:
+            urls.add(urljoin(source_js_url, ref))
+
+    # Detect Webpack runtime chunk pattern: e.g. e + "." + {0: "ab12cd34"}[e] + ".chunk.js"
+    if ".chunk.js" in js_text:
+        js_dir = source_js_url.rsplit("/", 1)[0] + "/"
+        for cid, chash in WEBPACK_CHUNK_HASH_RE.findall(js_text)[:40]:
+            urls.add(urljoin(js_dir, f"{cid}.{chash}.chunk.js"))
+
+    return sorted(urls)[:80]
 
 
 def concretize_template_path(path: str) -> str:

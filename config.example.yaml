@@ -50,20 +50,29 @@ roles:
 
 crawl:
   enabled: true
-  max_pages_per_role: 60
-  max_depth: 3
+  max_pages_per_role: 80
+  max_depth: 4
   parse_js_bundles: true
+  # Рекурсивный парсинг Webpack/Vite lazy-чанков и build-манифестов
+  parse_js_chunks: true
+  max_js_files: 60
   discover_openapi: true
-  # Node.js Playwright SPA-краулер (нужен `cd crawler-node && npm install && npx playwright install chromium`)
+  # Node.js Playwright SPA-краулер (кликает меню/вкладки + перехватывает XHR/Fetch и runtime JS-чанки)
   use_playwright_spa: false
-  playwright_max_pages: 20
+  playwright_max_pages: 30
+  playwright_click_navigation: true
+  playwright_max_clicks_per_page: 18
 
 fuzzing:
   enabled: true
   # Генерация контекстного словаря через gigacode (Qwen) по найденным путям и JS
   use_llm_wordlist: true
-  llm_wordlist_size: 80
+  llm_wordlist_size: 100
   custom_wordlist_path: null
+  # Рекурсивный дофаззинг: найденные пути дофаззятся на 2-м уровне
+  recursive_depth: 2
+  # Если в системе установлен ffuf — ускоряет большие словари автоматически
+  use_ffuf_if_available: true
   probe_405_methods: true
 
 replay:

@@ -41,6 +41,10 @@ class RoleConfig(BaseModel):
     headers: Dict[str, str] = Field(default_factory=dict)
     client_cert_path: Optional[str] = None
     client_key_path: Optional[str] = None
+    # Опционально: путь к локальному .har файлу из Chrome DevTools для этой роли
+    har_path: Optional[str] = None
+    # Автоматически подтянуть Cookie/Authorization из har_path, если cookies/headers пустые
+    extract_auth_from_har: bool = True
 
     def normalized_cookies(self) -> Dict[str, str]:
         if not self.cookies:
@@ -62,19 +66,29 @@ class RoleConfig(BaseModel):
 
 class CrawlConfig(BaseModel):
     enabled: bool = True
-    max_pages_per_role: int = 50
-    max_depth: int = 3
+    max_pages_per_role: int = 80
+    max_depth: int = 4
     parse_js_bundles: bool = True
+    # Рекурсивно находить и парсить Webpack/Vite lazy-чанки (.js)
+    parse_js_chunks: bool = True
+    max_js_files: int = 60
     discover_openapi: bool = True
+    # Node.js Playwright SPA-краулер (кликает меню/вкладки и перехватывает XHR/Fetch + JS-чанки)
     use_playwright_spa: bool = False
-    playwright_max_pages: int = 20
+    playwright_max_pages: int = 30
+    playwright_click_navigation: bool = True
+    playwright_max_clicks_per_page: int = 18
 
 
 class FuzzingConfig(BaseModel):
     enabled: bool = True
     use_llm_wordlist: bool = True
-    llm_wordlist_size: int = 80
+    llm_wordlist_size: int = 100
     custom_wordlist_path: Optional[str] = None
+    # Рекурсивный дофаззинг: найденные в 1-м раунде префиксы фаззятся на 2-м уровне
+    recursive_depth: int = 2
+    # Если установлен бинарник ffuf в PATH, использовать его для ускорения больших словарей
+    use_ffuf_if_available: bool = True
     probe_405_methods: bool = True
 
 
@@ -90,15 +104,10 @@ class ReplayConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     enabled: bool = True
-    # По умолчанию — прямой прокси gigacode-serve (https://github.com/errypie/gigacode)
-    # Если /proxy/v1 недоступен, Hyena автоматически переключится на /v1 (model="gigacode")
     base_url: str = "http://127.0.0.1:8765/proxy/v1"
-    # Любая строка, если gigacode-serve запущен без --token; либо ваш --token
     api_key: str = "local"
-    # "auto" — автовыбор из GET /models (Qwen для fast_model, DeepSeek/сильнейшая для reasoning_model)
     fast_model: str = "auto"
     reasoning_model: str = "auto"
-    # Фоллбэк на ACP-агента /v1 (model="gigacode"), если /proxy/v1 не включён
     fallback_to_gigacode_v1: bool = True
     max_body_chars_for_llm: int = 3500
     enable_adversarial_validator: bool = True

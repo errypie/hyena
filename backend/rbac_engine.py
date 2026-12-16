@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .config import AppConfig, RoleConfig
 from .crawler import discover_from_crawl
 from .fuzzer import run_directory_fuzzer
+from .har_importer import parse_har_data, parse_har_file
 from .http_client import RoleHttpClientPool
 from .llm_agents import LLMAgentSuite
 from .storage import Storage
@@ -270,30 +271,94 @@ def evaluate_deterministic(
     return assessment, True
 
 
-async def run_scan_pipeline(scan_id: str, config: AppConfig, storage: Storage) -> None:
-    """Full background scan workflow: Crawl -> Smart Fuzz -> Cross-Role Replay -> Semantic Diff -> Adversarial Validator."""
+async def run_scan_pipeline(
+    scan_id: str,
+    config: AppConfig,
+    storage: Storage,
+    har_uploads: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> None:
+    """
+    Full background scan workflow:
+    0. Optional HAR import (from UI uploads or role.har_path) + auto-auth extraction
+    1. Crawl + JS Lazy-Chunk Mining + OpenAPI + Optional Interactive Playwright SPA Crawler
+    2. Multi-level Recursive Contextual Directory & Endpoint Fuzzing (+ optional ffuf)
+    3. Cross-Role Replay Matrix (Admin vs User vs Unauth)
+    4. Heuristic + LLM Semantic Diff Analysis (DeepSeek / Qwen via gigacode)
+    5. Adversarial Validator Skeptic (DeepSeek) to cut false positives
+    """
 
     def log(msg: str, level: str = "INFO") -> None:
         storage.add_log(scan_id, msg, level)
 
+    har_uploads = har_uploads or {}
+    allowed_hosts = set(config.target.resolved_allowed_hosts())
+    roles_desc = config.sorted_roles_desc()
+    js_hints = set()
+
+    # ---------------- Phase 0: HAR Import (before HTTP pool so extracted cookies apply!) ----------------
+    har_imported_count = 0
+    for role in roles_desc:
+        parsed_har: Optional[Dict[str, Any]] = None
+        if role.name in har_uploads:
+            parsed_har = parse_har_data(
+                har_uploads[role.name], role_name=role.name, allowed_hosts=allowed_hosts
+            )
+            log(f"[HAR] Обработан загруженный HAR для роли '{role.name}': {len(parsed_har['endpoints'])} эндпоинтов")
+        elif role.har_path:
+            try:
+                parsed_har = parse_har_file(
+                    role.har_path, role_name=role.name, allowed_hosts=allowed_hosts
+                )
+                log(f"[HAR] Загружен файл {role.har_path} для роли '{role.name}': {len(parsed_har['endpoints'])} эндпоинтов")
+            except Exception as exc:
+                log(f"[HAR] Не удалось прочитать {role.har_path}: {exc}", level="ERROR")
+
+        if not parsed_har:
+            continue
+
+        if role.extract_auth_from_har:
+            if not role.normalized_cookies() and parsed_har["extracted_cookies"]:
+                role.cookies = parsed_har["extracted_cookies"]
+                log(f"[HAR] Автоматически извлечены куки ({len(parsed_har['extracted_cookies'])} шт.) для роли '{role.name}'")
+            for hk, hv in parsed_har["extracted_headers"].items():
+                if not any(k.lower() == hk.lower() for k in role.headers):
+                    role.headers[hk] = hv
+
+        for hint in parsed_har["js_hints"]:
+            js_hints.add(hint)
+
+        for ep in parsed_har["endpoints"]:
+            storage.upsert_endpoint(
+                scan_id,
+                str(ep["method"]),
+                str(ep["normalized_path"]),
+                str(ep["sample_url"]),
+                str(ep["discovery_source"]),
+                str(ep["discovered_by_role"]),
+                list(ep.get("tags") or []),
+                sample_body=ep.get("sample_body"),
+                sample_content_type=ep.get("sample_content_type"),
+            )
+            har_imported_count += 1
+
     pool = RoleHttpClientPool(config)
     llm = LLMAgentSuite(config.llm)
-    roles_desc = config.sorted_roles_desc()
 
     try:
         storage.update_scan(scan_id, status="running", phase="initializing_llm", progress=3)
         await llm.initialize(log=log)
 
-        storage.update_scan(scan_id, status="running", phase="crawling", progress=5)
+        storage.update_scan(scan_id, status="running", phase="crawling", progress=8)
         log(
             f"Старт сканирования '{config.target.name}' ({config.target.base_url}). "
             f"Роли: {', '.join(f'{r.name}({r.privilege_level})' for r in roles_desc)}"
+            + (f" | Импортировано из HAR: {har_imported_count}" if har_imported_count else "")
         )
 
-        # ---------------- Phase 1: Crawl + JS + OpenAPI (+ optional Playwright) ----------------
-        js_hints = set()
+        # ---------------- Phase 1: Crawl + JS Chunks + OpenAPI (+ optional Playwright) ----------------
         if config.crawl.enabled:
-            discovered, js_hints = await discover_from_crawl(config, pool, log)
+            discovered, crawl_js_hints = await discover_from_crawl(config, pool, log)
+            js_hints.update(crawl_js_hints)
             for ep in discovered:
                 storage.upsert_endpoint(
                     scan_id,
@@ -303,9 +368,11 @@ async def run_scan_pipeline(scan_id: str, config: AppConfig, storage: Storage) -
                     str(ep["discovery_source"]),
                     str(ep["discovered_by_role"]),
                     list(ep.get("tags") or []),
+                    sample_body=ep.get("sample_body"),
+                    sample_content_type=ep.get("sample_content_type"),
                 )
-            log(f"[Phase 1] После краулинга в карте API: {len(storage.get_endpoints(scan_id))} уникальных эндпоинтов")
-        else:
+            log(f"[Phase 1] После краулинга и HAR в карте API: {len(storage.get_endpoints(scan_id))} уникальных эндпоинтов")
+        elif har_imported_count == 0:
             for sp in config.target.seed_paths:
                 url = config.target.base_url + "/" + sp.lstrip("/")
                 storage.upsert_endpoint(scan_id, "GET", sp if sp.startswith("/") else "/" + sp, url, "seed", roles_desc[0].name)
@@ -369,7 +436,13 @@ async def run_scan_pipeline(scan_id: str, config: AppConfig, storage: Storage) -
                             "privilege_level": r.privilege_level,
                             "status_code": None,
                             "error": f"Skipped mutating method {method} (safe mode)",
-                            "curl_command": pool.build_curl(method, ep["sample_url"], r.name),
+                            "curl_command": pool.build_curl(
+                                method,
+                                ep["sample_url"],
+                                r.name,
+                                body=ep.get("sample_body"),
+                                content_type=ep.get("sample_content_type"),
+                            ),
                         },
                     )
                 return
@@ -380,6 +453,8 @@ async def run_scan_pipeline(scan_id: str, config: AppConfig, storage: Storage) -
                     r.name,
                     method,
                     ep["sample_url"],
+                    body=ep.get("sample_body") if method not in SAFE_METHODS else None,
+                    content_type=ep.get("sample_content_type") if method not in SAFE_METHODS else None,
                     max_preview_chars=max(4000, config.llm.max_body_chars_for_llm),
                 )
                 storage.save_role_response(scan_id, ep["id"], resp)

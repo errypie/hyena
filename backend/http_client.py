@@ -81,7 +81,15 @@ class RoleHttpClientPool:
             )
         return self._clients[role_name]
 
-    def build_curl(self, method: str, url: str, role_name: str) -> str:
+    def build_curl(
+        self,
+        method: str,
+        url: str,
+        role_name: str,
+        *,
+        body: Optional[str] = None,
+        content_type: Optional[str] = None,
+    ) -> str:
         role = self._roles_by_name[role_name]
         parts = ["curl", "-i", "-X", method.upper()]
         if not self.config.tls.verify_ssl:
@@ -96,10 +104,14 @@ class RoleHttpClientPool:
             parts.extend(["--key", key_path])
         for k, v in role.headers.items():
             parts.extend(["-H", f"{k}: {v}"])
+        if content_type and not any(k.lower() == "content-type" for k in role.headers):
+            parts.extend(["-H", f"Content-Type: {content_type}"])
         cookies = role.normalized_cookies()
         if cookies:
             cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
             parts.extend(["-H", f"Cookie: {cookie_str}"])
+        if body:
+            parts.extend(["--data-raw", body[:2000]])
         parts.append(url)
         return " ".join(shlex.quote(p) for p in parts)
 
@@ -109,6 +121,8 @@ class RoleHttpClientPool:
         method: str,
         url: str,
         *,
+        body: Optional[str] = None,
+        content_type: Optional[str] = None,
         max_preview_chars: int = 4000,
     ) -> Dict[str, Any]:
         role = self._roles_by_name[role_name]
@@ -118,7 +132,7 @@ class RoleHttpClientPool:
                 "privilege_level": role.privilege_level,
                 "status_code": None,
                 "error": f"Blocked by Scope Guard: {url}",
-                "curl_command": self.build_curl(method, url, role_name),
+                "curl_command": self.build_curl(method, url, role_name, body=body, content_type=content_type),
             }
 
         async with self.semaphore:
@@ -126,7 +140,12 @@ class RoleHttpClientPool:
             client = self.get_client(role_name)
             t0 = time.monotonic()
             try:
-                resp = await client.request(method.upper(), url)
+                req_kwargs: Dict[str, Any] = {}
+                if body is not None:
+                    req_kwargs["content"] = body.encode("utf-8")
+                    if content_type:
+                        req_kwargs["headers"] = {"Content-Type": content_type}
+                resp = await client.request(method.upper(), url, **req_kwargs)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 raw_bytes = resp.content or b""
                 content_type = resp.headers.get("content-type", "")
@@ -171,7 +190,7 @@ class RoleHttpClientPool:
                     "headers": interesting_headers,
                     "elapsed_ms": elapsed_ms,
                     "error": None,
-                    "curl_command": self.build_curl(method, url, role_name),
+                    "curl_command": self.build_curl(method, url, role_name, body=body, content_type=content_type),
                 }
             except Exception as exc:
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -189,7 +208,7 @@ class RoleHttpClientPool:
                     "headers": {},
                     "elapsed_ms": elapsed_ms,
                     "error": f"{type(exc).__name__}: {exc}",
-                    "curl_command": self.build_curl(method, url, role_name),
+                    "curl_command": self.build_curl(method, url, role_name, body=body, content_type=content_type),
                 }
 
     async def close(self) -> None:

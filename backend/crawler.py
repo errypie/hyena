@@ -3,7 +3,7 @@ import json
 import subprocess
 from collections import deque
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -13,6 +13,7 @@ from .http_client import RoleHttpClientPool
 from .normalizer import (
     clean_sample_url,
     concretize_template_path,
+    extract_js_chunk_refs,
     extract_routes_from_js,
     infer_path_tags,
     is_js_file,
@@ -26,10 +27,20 @@ OPENAPI_CANDIDATE_PATHS = [
     "/swagger.json",
     "/v2/api-docs",
     "/v3/api-docs",
+    "/api-docs",
     "/api/openapi.json",
     "/api/swagger.json",
     "/api/v1/openapi.json",
+    "/api/v2/openapi.json",
+    "/swagger/v1/swagger.json",
     "/docs/openapi.json",
+]
+
+MANIFEST_CANDIDATE_PATHS = [
+    "/asset-manifest.json",
+    "/manifest.json",
+    "/.vite/manifest.json",
+    "/static/manifest.json",
 ]
 
 
@@ -37,21 +48,30 @@ async def discover_from_crawl(
     config: AppConfig,
     pool: RoleHttpClientPool,
     log: Callable[[str], None],
-) -> Tuple[List[Dict[str, object]], Set[str]]:
+) -> Tuple[List[Dict[str, Any]], Set[str]]:
     """
-    Crawl target under each configured role (highest privilege first):
-    - HTML links & forms
-    - JavaScript bundle route extraction
-    - OpenAPI / Swagger auto-discovery
-    - Optional Node.js Playwright SPA network capture
-    Returns (discovered_endpoints, js_snippets_for_llm_context).
+    Multi-source API & route discovery under configured roles:
+    1. OpenAPI / Swagger auto-discovery
+    2. robots.txt hints
+    3. Multi-role HTML + Forms crawl
+    4. Deep recursive JS bundle + Webpack/Vite lazy-chunk analyzer
+    5. Optional Node.js Playwright interactive SPA crawler (menus/tabs + XHR/Fetch + runtime JS chunks)
     """
-    discovered: List[Dict[str, object]] = []
+    discovered: List[Dict[str, Any]] = []
+    js_queue: deque = deque()
     js_visited: Set[str] = set()
     js_hints: Set[str] = set()
     base_url = config.target.base_url
 
-    def _add(method: str, url: str, source: str, role_name: str, extra_tags: Optional[List[str]] = None) -> None:
+    def _add(
+        method: str,
+        url: str,
+        source: str,
+        role_name: str,
+        extra_tags: Optional[List[str]] = None,
+        sample_body: Optional[str] = None,
+        sample_content_type: Optional[str] = None,
+    ) -> None:
         if not pool.is_in_scope(url):
             return
         parsed = urlparse(url)
@@ -67,13 +87,22 @@ async def discover_from_crawl(
                 "discovery_source": source,
                 "discovered_by_role": role_name,
                 "tags": tags,
+                "sample_body": sample_body,
+                "sample_content_type": sample_content_type,
             }
         )
+
+    def _enqueue_js(js_url: Optional[str], role_name: str) -> None:
+        if not js_url or js_url in js_visited or not pool.is_in_scope(js_url):
+            return
+        if not is_js_file(urlparse(js_url).path):
+            return
+        js_queue.append((js_url, role_name))
 
     roles = config.sorted_roles_desc()
     highest_role = roles[0].name if roles else "admin"
 
-    # 1. OpenAPI / Swagger discovery (under highest role)
+    # 1. OpenAPI / Swagger discovery
     if config.crawl.discover_openapi:
         openapi_urls = [urljoin(base_url + "/", p.lstrip("/")) for p in OPENAPI_CANDIDATE_PATHS]
         for custom_url in config.target.openapi_urls:
@@ -81,7 +110,7 @@ async def discover_from_crawl(
                 custom_url if custom_url.startswith("http") else urljoin(base_url + "/", custom_url.lstrip("/"))
             )
         for oa_url in dict.fromkeys(openapi_urls):
-            resp = await pool.request(highest_role, "GET", oa_url, max_preview_chars=120000)
+            resp = await pool.request(highest_role, "GET", oa_url, max_preview_chars=150000)
             if resp.get("status_code") == 200 and resp.get("full_text"):
                 try:
                     spec = json.loads(resp["full_text"])
@@ -93,7 +122,21 @@ async def discover_from_crawl(
                 except Exception:
                     pass
 
-    # 2. robots.txt / sitemap.xml (quick passive hints)
+    # 2. Webpack / Vite build manifests (uncovers lazy JS chunks even without clicking!)
+    if config.crawl.parse_js_bundles and config.crawl.parse_js_chunks:
+        for mpath in MANIFEST_CANDIDATE_PATHS:
+            murl = urljoin(base_url + "/", mpath.lstrip("/"))
+            mresp = await pool.request(highest_role, "GET", murl, max_preview_chars=120000)
+            if mresp.get("status_code") == 200 and mresp.get("full_text"):
+                try:
+                    mjson = json.loads(mresp["full_text"])
+                    for chunk_url in _extract_js_from_manifest(mjson, base_url):
+                        _enqueue_js(chunk_url, highest_role)
+                    log(f"[JS-Manifest] Обнаружен манифест {mpath} (в очереди JS-чанков: {len(js_queue)})")
+                except Exception:
+                    pass
+
+    # 3. robots.txt passive hints
     robots = await pool.request(highest_role, "GET", urljoin(base_url + "/", "robots.txt"))
     if robots.get("status_code") == 200 and robots.get("full_text"):
         for line in robots["full_text"].splitlines():
@@ -105,12 +148,11 @@ async def discover_from_crawl(
                     if u:
                         _add("GET", u, "robots", highest_role, ["robots"])
 
-    # 3. Multi-role HTML + JS crawl (critical so admin-only links & JS routes are found!)
-    # Only crawl authenticated roles + highest role (skip duplicate crawling for unauth unless it's the only role)
+    # 4. Multi-role HTML + script collection
     crawl_roles = [r for r in roles if r.privilege_level > 0] or roles[:1]
 
     for role in crawl_roles:
-        log(f"[Crawl] Обход под ролью '{role.name}' (max_pages={config.crawl.max_pages_per_role})")
+        log(f"[Crawl] HTML-обход под ролью '{role.name}' (max_pages={config.crawl.max_pages_per_role})")
         visited_pages: Set[str] = set()
         queue: deque = deque()
         for sp in config.target.seed_paths:
@@ -125,14 +167,13 @@ async def discover_from_crawl(
                 continue
             visited_pages.add(url)
 
-            resp = await pool.request(role.name, "GET", url, max_preview_chars=150000)
+            resp = await pool.request(role.name, "GET", url, max_preview_chars=180000)
             status = resp.get("status_code")
             if not status:
                 continue
 
             _add("GET", url, "crawl", role.name)
 
-            # Follow same-scope redirect target as a discovered page
             loc = resp.get("redirect_location")
             if loc:
                 redir_url = clean_sample_url(url, loc)
@@ -141,13 +182,11 @@ async def discover_from_crawl(
 
             ctype = (resp.get("content_type") or "").lower()
             text = resp.get("full_text") or ""
-
             if "html" not in ctype:
                 continue
 
             soup = BeautifulSoup(text, "html.parser")
 
-            # Links (<a href>)
             for a in soup.find_all("a", href=True):
                 target = clean_sample_url(url, a["href"])
                 if not target or not pool.is_in_scope(target):
@@ -158,7 +197,6 @@ async def discover_from_crawl(
                 if target not in visited_pages and depth + 1 <= config.crawl.max_depth:
                     queue.append((target, depth + 1))
 
-            # Forms (<form action method>)
             for form in soup.find_all("form"):
                 action = form.get("action") or url
                 method = (form.get("method") or "GET").upper()
@@ -166,54 +204,104 @@ async def discover_from_crawl(
                 if target and pool.is_in_scope(target):
                     _add(method, target, "form", role.name, ["form"])
 
-            # Inline scripts & external JS bundles
             if config.crawl.parse_js_bundles:
+                # Modulepreload / prefetch links (Vite/Webpack lazy chunks!)
+                for link in soup.find_all("link", href=True):
+                    href = link.get("href") or ""
+                    if is_js_file(href):
+                        _enqueue_js(clean_sample_url(url, href), role.name)
+
                 for script in soup.find_all("script"):
                     src = script.get("src")
                     if src:
-                        js_url = clean_sample_url(url, src)
-                        if js_url and pool.is_in_scope(js_url) and js_url not in js_visited:
-                            js_visited.add(js_url)
-                            js_resp = await pool.request(role.name, "GET", js_url, max_preview_chars=400000)
-                            js_body = js_resp.get("full_text") or ""
-                            if js_body:
-                                routes = extract_routes_from_js(js_body)
-                                for rpath in routes:
-                                    js_hints.add(rpath)
-                                    probe = clean_sample_url(base_url, concretize_template_path(rpath))
-                                    if probe:
-                                        _add("GET", probe, "js", role.name, ["js-extracted"])
+                        _enqueue_js(clean_sample_url(url, src), role.name)
                     elif script.string:
-                        routes = extract_routes_from_js(script.string)
-                        for rpath in routes:
+                        for rpath in extract_routes_from_js(script.string):
                             js_hints.add(rpath)
                             probe = clean_sample_url(base_url, concretize_template_path(rpath))
                             if probe:
                                 _add("GET", probe, "js-inline", role.name, ["js-extracted"])
 
-    # 4. Optional Node.js Playwright SPA network interceptor
+    # 5. Optional Node.js Playwright interactive SPA crawler (menus/tabs + XHR/Fetch + runtime chunks)
     if config.crawl.use_playwright_spa:
-        spa_results = await _run_playwright_spa_crawler(config, log)
-        for item in spa_results:
+        spa_data = await _run_playwright_spa_crawler(config, log)
+        for item in spa_data.get("apiRequests", []):
             _add(
                 item["method"],
                 item["url"],
                 "playwright-spa",
                 item["role"],
                 ["spa-xhr"],
+                sample_body=item.get("postData"),
+                sample_content_type=item.get("contentType"),
             )
+        for chunk_url in spa_data.get("jsChunkUrls", []):
+            _enqueue_js(chunk_url, highest_role)
+
+    # 6. Process JS queue recursively (analyzes main bundles + lazy Webpack/Vite chunks!)
+    if config.crawl.parse_js_bundles and js_queue:
+        js_routes_count = 0
+        while js_queue and len(js_visited) < config.crawl.max_js_files:
+            js_url, role_name = js_queue.popleft()
+            if js_url in js_visited:
+                continue
+            js_visited.add(js_url)
+
+            js_resp = await pool.request(role_name, "GET", js_url, max_preview_chars=500000)
+            if js_resp.get("status_code") != 200:
+                continue
+            js_body = js_resp.get("full_text") or ""
+            if not js_body:
+                continue
+
+            routes = extract_routes_from_js(js_body)
+            js_routes_count += len(routes)
+            src_tag = "js-chunk" if len(js_visited) > 3 else "js"
+            for rpath in routes:
+                js_hints.add(rpath)
+                probe = clean_sample_url(base_url, concretize_template_path(rpath))
+                if probe:
+                    _add("GET", probe, src_tag, role_name, ["js-extracted"])
+
+            if config.crawl.parse_js_chunks and len(js_visited) < config.crawl.max_js_files:
+                for chunk_ref in extract_js_chunk_refs(js_body, js_url, base_url):
+                    _enqueue_js(chunk_ref, role_name)
+
+        log(
+            f"[JS-Analyzer] Разобрано {len(js_visited)} JS-файлов/чанков, "
+            f"извлечено {js_routes_count} упоминаний маршрутов"
+        )
 
     return discovered, js_hints
 
 
+def _extract_js_from_manifest(obj: Any, base_url: str) -> List[str]:
+    """Recursively collect .js file paths from Webpack asset-manifest.json or Vite manifest.json."""
+    found: Set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            if is_js_file(node) and not node.startswith(("http://", "https://", "data:")):
+                found.add(urljoin(base_url + "/", node.lstrip("/")))
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            for val in node.values():
+                _walk(val)
+
+    _walk(obj)
+    return sorted(found)[:60]
+
+
 async def _run_playwright_spa_crawler(
     config: AppConfig, log: Callable[[str], None]
-) -> List[Dict[str, str]]:
+) -> Dict[str, Any]:
     """Invoke crawler-node/spa_crawler.mjs if Playwright is installed."""
     script_path = Path(__file__).resolve().parent.parent / "crawler-node" / "spa_crawler.mjs"
     if not script_path.exists():
         log("[Playwright] spa_crawler.mjs не найден, пропускаем SPA-краулинг")
-        return []
+        return {"apiRequests": [], "jsChunkUrls": []}
 
     payload = {
         "baseUrl": config.target.base_url,
@@ -221,18 +309,25 @@ async def _run_playwright_spa_crawler(
         "seedPaths": config.target.seed_paths,
         "ignoreHTTPSErrors": not config.tls.verify_ssl,
         "maxPages": config.crawl.playwright_max_pages,
+        "clickNavigation": config.crawl.playwright_click_navigation,
+        "maxClicksPerPage": config.crawl.playwright_max_clicks_per_page,
         "roles": [
             {
                 "name": r.name,
                 "cookies": r.normalized_cookies(),
                 "headers": r.headers,
+                "clientCertPath": r.client_cert_path or config.tls.client_cert_path,
+                "clientKeyPath": r.client_key_path or config.tls.client_key_path,
             }
             for r in config.sorted_roles_desc()
             if r.privilege_level > 0
         ],
     }
 
-    log("[Playwright] Запуск Node.js SPA-краулера для перехвата XHR/Fetch...")
+    log(
+        f"[Playwright] Запуск интерактивного SPA-краулера "
+        f"(max_pages={config.crawl.playwright_max_pages}, click_nav={config.crawl.playwright_click_navigation})..."
+    )
     try:
         proc = await asyncio.create_subprocess_exec(
             "node",
@@ -243,15 +338,20 @@ async def _run_playwright_spa_crawler(
         )
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(json.dumps(payload).encode("utf-8")),
-            timeout=180.0,
+            timeout=240.0,
         )
         if proc.returncode != 0:
             err_msg = stderr.decode("utf-8", errors="replace").strip()[:400]
-            log(f"[Playwright] Пропущено (ошибка запуска Node/Playwright): {err_msg}")
-            return []
-        data = json.loads(stdout.decode("utf-8", errors="replace") or "[]")
-        log(f"[Playwright] Перехвачено {len(data)} XHR/Fetch API-запросов")
+            log(f"[Playwright] Пропущено (ошибка Node/Playwright): {err_msg}")
+            return {"apiRequests": [], "jsChunkUrls": []}
+        data = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
+        if isinstance(data, list):
+            data = {"apiRequests": data, "jsChunkUrls": []}
+        log(
+            f"[Playwright] Перехвачено {len(data.get('apiRequests', []))} XHR/Fetch запросов "
+            f"и {len(data.get('jsChunkUrls', []))} runtime JS-чанков"
+        )
         return data
     except Exception as exc:
         log(f"[Playwright] Не удалось запустить SPA-краулер: {exc}")
-        return []
+        return {"apiRequests": [], "jsChunkUrls": []}

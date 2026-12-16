@@ -1,4 +1,5 @@
 import asyncio
+import json
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -10,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .config import AppConfig, LLMConfig, load_config_from_yaml_str
+from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite
 from .rbac_engine import run_scan_pipeline
 from .storage import Storage
@@ -37,6 +39,14 @@ _running_tasks: Dict[str, asyncio.Task] = {}
 class StartScanRequest(BaseModel):
     config_yaml: Optional[str] = None
     config: Optional[Dict[str, Any]] = None
+    # role_name -> raw HAR JSON string (uploaded from DevTools via Web UI)
+    har_uploads: Optional[Dict[str, str]] = None
+
+
+class InspectHarRequest(BaseModel):
+    har_json: str
+    role_name: str = "admin"
+    allowed_hosts: Optional[list] = None
 
 
 class HumanDecisionRequest(BaseModel):
@@ -81,6 +91,25 @@ async def list_scans() -> Dict[str, Any]:
     return {"scans": storage.list_scans()}
 
 
+@app.post("/api/har/inspect")
+async def inspect_har(req: InspectHarRequest) -> Dict[str, Any]:
+    """Quickly parse an uploaded DevTools HAR file so the UI can auto-fill base_url, cookies & headers."""
+    try:
+        raw = json.loads(req.har_json)
+        allowed = {str(h).lower() for h in (req.allowed_hosts or []) if h}
+        parsed = parse_har_data(raw, role_name=req.role_name, allowed_hosts=allowed or None)
+        cookie_str = "; ".join(f"{k}={v}" for k, v in parsed["extracted_cookies"].items())
+        return {
+            "endpoints_count": len(parsed["endpoints"]),
+            "inferred_base_url": parsed["inferred_base_url"],
+            "cookie_string": cookie_str,
+            "extracted_headers": parsed["extracted_headers"],
+            "js_hints_count": len(parsed["js_hints"]),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректный HAR-файл: {exc}")
+
+
 @app.post("/api/scans")
 async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
     try:
@@ -96,10 +125,20 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
     if not cfg.roles:
         raise HTTPException(status_code=400, detail="В конфиге должна быть указана хотя бы одна роль")
 
+    parsed_har_uploads: Dict[str, Dict[str, Any]] = {}
+    if req.har_uploads:
+        for role_name, har_text in req.har_uploads.items():
+            if not har_text:
+                continue
+            try:
+                parsed_har_uploads[role_name] = json.loads(har_text)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Ошибка парсинга HAR для роли '{role_name}': {exc}")
+
     scan_id = uuid.uuid4().hex[:12]
     storage.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
 
-    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, storage))
+    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, storage, har_uploads=parsed_har_uploads))
     _running_tasks[scan_id] = task
     task.add_done_callback(lambda _t, sid=scan_id: _running_tasks.pop(sid, None))
 

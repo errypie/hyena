@@ -25,6 +25,19 @@ function statusPillClass(code, err) {
   return 'pill-muted';
 }
 
+function parseHeadersInput(raw) {
+  const out = {};
+  for (const line of (raw || '').split('\n')) {
+    const idx = line.indexOf(':');
+    if (idx > 0) {
+      const k = line.slice(0, idx).trim();
+      const v = line.slice(idx + 1).trim();
+      if (k && v) out[k] = v;
+    }
+  }
+  return out;
+}
+
 export default function App() {
   const [scans, setScans] = useState([]);
   const [selectedScanId, setSelectedScanId] = useState(null);
@@ -36,10 +49,41 @@ export default function App() {
   const [showLogs, setShowLogs] = useState(false);
 
   const [showNewModal, setShowNewModal] = useState(false);
+  const [modalTab, setModalTab] = useState('form'); // 'form' | 'yaml'
   const [configYaml, setConfigYaml] = useState('');
   const [exampleYaml, setExampleYaml] = useState('');
   const [launchError, setLaunchError] = useState('');
   const [launching, setLaunching] = useState(false);
+
+  // Simple Form State (zero YAML pain!)
+  const [formState, setFormState] = useState({
+    targetName: 'Staging Portal',
+    baseUrl: '',
+    allowedHosts: '',
+    seedPaths: '/, /admin, /dashboard',
+    openapiUrls: '',
+    verifySsl: false,
+    caCertPath: '',
+    clientCertPath: '',
+    clientKeyPath: '',
+    adminCookie: '',
+    adminHeaders: '',
+    userCookie: '',
+    userHeaders: '',
+    includeUnauth: true,
+    usePlaywrightSpa: false,
+    parseJsChunks: true,
+    fuzzingEnabled: true,
+    recursiveDepth: 2,
+    llmEnabled: true,
+    llmBaseUrl: 'http://127.0.0.1:8765/proxy/v1',
+    llmApiKey: 'local',
+    allowMutating: false,
+    rps: 15,
+  });
+
+  // Uploaded HAR files per role (roleName -> { filename, rawJson, summary })
+  const [harFiles, setHarFiles] = useState({});
 
   const [decisionNote, setDecisionNote] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
@@ -151,14 +195,192 @@ export default function App() {
     }
   }, [selectedRow?.id]);
 
+  function updateForm(key, val) {
+    setFormState((prev) => ({ ...prev, [key]: val }));
+  }
+
+  async function handleHarUpload(roleName, event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setLaunchError('');
+    try {
+      const text = await file.text();
+      const allowedList = formState.allowedHosts
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch('/api/har/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          har_json: text,
+          role_name: roleName,
+          allowed_hosts: allowedList.length > 0 ? allowedList : null,
+        }),
+      });
+      const info = await res.json();
+      if (!res.ok) {
+        setLaunchError(info.detail || 'Ошибка чтения HAR');
+        return;
+      }
+      setHarFiles((prev) => ({
+        ...prev,
+        [roleName]: { filename: file.name, rawJson: text, summary: info },
+      }));
+
+      // Auto-fill Base URL, Cookies, and Auth headers from HAR!
+      setFormState((prev) => {
+        const next = { ...prev };
+        if (!next.baseUrl && info.inferred_base_url) {
+          next.baseUrl = info.inferred_base_url;
+        }
+        if (roleName === 'admin' && !next.adminCookie && info.cookie_string) {
+          next.adminCookie = info.cookie_string;
+        }
+        if (roleName === 'user' && !next.userCookie && info.cookie_string) {
+          next.userCookie = info.cookie_string;
+        }
+        const hdrLines = Object.entries(info.extracted_headers || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\n');
+        if (roleName === 'admin' && !next.adminHeaders && hdrLines) {
+          next.adminHeaders = hdrLines;
+        }
+        if (roleName === 'user' && !next.userHeaders && hdrLines) {
+          next.userHeaders = hdrLines;
+        }
+        return next;
+      });
+    } catch (err) {
+      setLaunchError(`Не удалось прочитать HAR: ${err}`);
+    } finally {
+      event.target.value = '';
+    }
+  }
+
+  function buildConfigFromForm() {
+    const baseUrl = formState.baseUrl.trim();
+    if (!baseUrl) {
+      throw new Error('Укажите Base URL стенда (или загрузите .har — URL подставится сам)');
+    }
+    const allowedHosts = formState.allowedHosts
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const seedPaths = formState.seedPaths
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const openapiUrls = formState.openapiUrls
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const roleList = [
+      {
+        name: 'admin',
+        privilege_level: 100,
+        description: 'Администратор',
+        cookies: formState.adminCookie,
+        headers: parseHeadersInput(formState.adminHeaders),
+        extract_auth_from_har: true,
+      },
+      {
+        name: 'user',
+        privilege_level: 10,
+        description: 'Обычный пользователь',
+        cookies: formState.userCookie,
+        headers: parseHeadersInput(formState.userHeaders),
+        extract_auth_from_har: true,
+      },
+    ];
+    if (formState.includeUnauth) {
+      roleList.push({
+        name: 'unauth',
+        privilege_level: 0,
+        description: 'Гость без авторизации',
+        cookies: {},
+        headers: {},
+      });
+    }
+
+    return {
+      target: {
+        name: formState.targetName.trim() || baseUrl,
+        base_url: baseUrl,
+        allowed_hosts: allowedHosts,
+        seed_paths: seedPaths.length > 0 ? seedPaths : ['/'],
+        openapi_urls: openapiUrls,
+      },
+      tls: {
+        verify_ssl: formState.verifySsl,
+        ca_cert_path: formState.caCertPath.trim() || null,
+        client_cert_path: formState.clientCertPath.trim() || null,
+        client_key_path: formState.clientKeyPath.trim() || null,
+      },
+      roles: roleList,
+      crawl: {
+        enabled: true,
+        max_pages_per_role: 80,
+        max_depth: 4,
+        parse_js_bundles: true,
+        parse_js_chunks: formState.parseJsChunks,
+        max_js_files: 60,
+        discover_openapi: true,
+        use_playwright_spa: formState.usePlaywrightSpa,
+        playwright_max_pages: 30,
+        playwright_click_navigation: true,
+        playwright_max_clicks_per_page: 18,
+      },
+      fuzzing: {
+        enabled: formState.fuzzingEnabled,
+        use_llm_wordlist: formState.llmEnabled,
+        llm_wordlist_size: 100,
+        recursive_depth: Number(formState.recursiveDepth) || 2,
+        use_ffuf_if_available: true,
+        probe_405_methods: true,
+      },
+      replay: {
+        allow_mutating_methods: formState.allowMutating,
+        blocked_path_keywords: ['logout', 'signout', 'delete-account', 'reset-db'],
+        requests_per_second: Number(formState.rps) || 15,
+        concurrency: 8,
+        timeout_seconds: 15.0,
+      },
+      llm: {
+        enabled: formState.llmEnabled,
+        base_url: formState.llmBaseUrl.trim() || 'http://127.0.0.1:8765/proxy/v1',
+        api_key: formState.llmApiKey.trim() || 'local',
+        fast_model: 'auto',
+        reasoning_model: 'auto',
+        fallback_to_gigacode_v1: true,
+        max_body_chars_for_llm: 3500,
+        enable_adversarial_validator: true,
+        min_alert_confidence: 0.75,
+        timeout_seconds: 120.0,
+        verify_ssl: false,
+      },
+    };
+  }
+
   async function handleStartScan() {
     setLaunchError('');
     setLaunching(true);
     try {
+      const harPayload = {};
+      for (const [roleName, item] of Object.entries(harFiles)) {
+        if (item?.rawJson) harPayload[roleName] = item.rawJson;
+      }
+
+      const body =
+        modalTab === 'form'
+          ? { config: buildConfigFromForm(), har_uploads: harPayload }
+          : { config_yaml: configYaml, har_uploads: harPayload };
+
       const res = await fetch('/api/scans', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config_yaml: configYaml }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -170,7 +392,7 @@ export default function App() {
         setSelectedRowId(null);
       }
     } catch (e) {
-      setLaunchError(String(e));
+      setLaunchError(e.message || String(e));
     } finally {
       setLaunching(false);
     }
@@ -276,11 +498,11 @@ export default function App() {
 
       <main className="main">
         {!scan ? (
-          <div style={{ maxWidth: 640, marginTop: 40 }}>
+          <div style={{ maxWidth: 660, marginTop: 40 }}>
             <h2>Карта API и матрица разграничения прав (Admin vs User)</h2>
             <p style={{ color: 'var(--muted)' }}>
-              Запустите сканирование тестового стенда: система соберёт эндпоинты (краулинг HTML/JS, OpenAPI, контекстный фаззинг),
-              проиграет их под разными учётками и подсветит места, где у обычного пользователя или гостя есть доступ к админским функциям.
+              Загрузите <code>.har</code> из DevTools или укажите URL и куки — Hyena соберёт карту API
+              (HAR + Playwright SPA + JS-чанки + OpenAPI + рекурсивный фаззинг), сравнит права ролей и подсветит обходы RBAC.
             </p>
             <button className="btn btn-primary" onClick={() => setShowNewModal(true)}>
               Запустить первый скан
@@ -441,9 +663,7 @@ export default function App() {
                               <span className={`pill ${statusPillClass(rr.status_code, rr.error)}`}>
                                 {rr.error ? 'SKIP/ERR' : `${rr.status_code}`}
                               </span>
-                              {!rr.error && (
-                                <div className="subtext">{rr.body_size} B</div>
-                              )}
+                              {!rr.error && <div className="subtext">{rr.body_size} B</div>}
                             </td>
                           );
                         })}
@@ -491,6 +711,15 @@ export default function App() {
                     Закрыть
                   </button>
                 </div>
+
+                {selectedRow.sample_body && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="subtext">Захваченное тело запроса ({selectedRow.sample_content_type || 'raw'}):</div>
+                    <div className="code-block" style={{ maxHeight: 110, marginTop: 4 }}>
+                      {selectedRow.sample_body}
+                    </div>
+                  </div>
+                )}
 
                 {selectedRow.assessment && (
                   <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: 'var(--panel-alt)', border: '1px solid var(--border)' }}>
@@ -590,27 +819,244 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowNewModal(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0 }}>Запуск нового фонового сканирования (YAML)</h3>
-              <div style={{ display: 'flex', gap: 8 }}>
-                {exampleYaml && (
-                  <button className="btn btn-sm" onClick={() => setConfigYaml(exampleYaml)}>
-                    Шаблон для стенда (TLS + gigacode)
-                  </button>
-                )}
-                <button className="btn btn-sm" onClick={() => setShowNewModal(false)}>
-                  ✕
+              <h3 style={{ margin: 0 }}>Новый фоновый скан</h3>
+              <button className="btn btn-sm" onClick={() => setShowNewModal(false)}>
+                ✕
+              </button>
+            </div>
+
+            <div className="tab-bar">
+              <button
+                className={`btn btn-sm ${modalTab === 'form' ? 'btn-primary' : ''}`}
+                onClick={() => setModalTab('form')}
+              >
+                Простая форма + HAR (без YAML)
+              </button>
+              <button
+                className={`btn btn-sm ${modalTab === 'yaml' ? 'btn-primary' : ''}`}
+                onClick={() => setModalTab('yaml')}
+              >
+                YAML-конфиг (продвинутый)
+              </button>
+              {modalTab === 'yaml' && exampleYaml && (
+                <button
+                  className="btn btn-sm"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() => setConfigYaml(exampleYaml)}
+                >
+                  Шаблон для стенда (TLS + gigacode)
                 </button>
+              )}
+            </div>
+
+            {modalTab === 'form' ? (
+              <div className="form-scroll">
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label>Base URL стенда (или загрузите .har ниже)</label>
+                    <input
+                      className="input"
+                      placeholder="https://staging.internal.local"
+                      value={formState.baseUrl}
+                      onChange={(e) => updateForm('baseUrl', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Название проекта</label>
+                    <input
+                      className="input"
+                      value={formState.targetName}
+                      onChange={(e) => updateForm('targetName', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Стартовые пути (через запятую)</label>
+                    <input
+                      className="input"
+                      value={formState.seedPaths}
+                      onChange={(e) => updateForm('seedPaths', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Доп. разрешённые хосты (Scope, через запятую)</label>
+                    <input
+                      className="input"
+                      placeholder="api.staging.internal.local"
+                      value={formState.allowedHosts}
+                      onChange={(e) => updateForm('allowedHosts', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* Admin Role Card */}
+                <div className="role-card">
+                  <div className="role-card-head">
+                    <strong>Роль: admin (lvl 100)</strong>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      {harFiles.admin && (
+                        <span className="pill pill-ok">
+                          HAR: {harFiles.admin.filename} ({harFiles.admin.summary.endpoints_count} API)
+                        </span>
+                      )}
+                      <label className="btn btn-sm file-btn">
+                        Загрузить admin.har (DevTools)
+                        <input type="file" accept=".har,.json" onChange={(e) => handleHarUpload('admin', e)} />
+                      </label>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>Cookie (просто Ctrl+V из DevTools, можно с префиксом Cookie:)</label>
+                    <textarea
+                      placeholder="dtCookie=...; SESSION_ID=... (или загрузите admin.har — заполнится само)"
+                      value={formState.adminCookie}
+                      onChange={(e) => updateForm('adminCookie', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Доп. заголовки (по одному на строку, опционально)</label>
+                    <textarea
+                      style={{ minHeight: 40 }}
+                      placeholder="Authorization: Bearer eyJ..."
+                      value={formState.adminHeaders}
+                      onChange={(e) => updateForm('adminHeaders', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* User Role Card */}
+                <div className="role-card">
+                  <div className="role-card-head">
+                    <strong>Роль: user (lvl 10)</strong>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      {harFiles.user && (
+                        <span className="pill pill-ok">
+                          HAR: {harFiles.user.filename} ({harFiles.user.summary.endpoints_count} API)
+                        </span>
+                      )}
+                      <label className="btn btn-sm file-btn">
+                        Загрузить user.har (DevTools)
+                        <input type="file" accept=".har,.json" onChange={(e) => handleHarUpload('user', e)} />
+                      </label>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>Cookie обычного пользователя (Ctrl+V из DevTools)</label>
+                    <textarea
+                      placeholder="dtCookie=...; SESSION_ID=... (или загрузите user.har)"
+                      value={formState.userCookie}
+                      onChange={(e) => updateForm('userCookie', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Доп. заголовки (опционально)</label>
+                    <textarea
+                      style={{ minHeight: 40 }}
+                      placeholder="Authorization: Bearer eyJ..."
+                      value={formState.userHeaders}
+                      onChange={(e) => updateForm('userHeaders', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* TLS & Discovery Options */}
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label>Клиентский сертификат / CA (пути на диске, опционально)</label>
+                    <input
+                      className="input"
+                      placeholder="client.crt (или combined .pem)"
+                      value={formState.clientCertPath}
+                      onChange={(e) => updateForm('clientCertPath', e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Ключ клиентского сертификата (опционально)</label>
+                    <input
+                      className="input"
+                      placeholder="client.key"
+                      value={formState.clientKeyPath}
+                      onChange={(e) => updateForm('clientKeyPath', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="check-grid">
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={formState.usePlaywrightSpa}
+                      onChange={(e) => updateForm('usePlaywrightSpa', e.target.checked)}
+                    />
+                    Playwright SPA-краулер (кликает меню/вкладки + XHR)
+                  </label>
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={formState.parseJsChunks}
+                      onChange={(e) => updateForm('parseJsChunks', e.target.checked)}
+                    />
+                    Глубокий парсинг JS-чанков (Webpack/Vite)
+                  </label>
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={formState.fuzzingEnabled}
+                      onChange={(e) => updateForm('fuzzingEnabled', e.target.checked)}
+                    />
+                    Рекурсивный фаззинг (2 ур.) + словарь gigacode
+                  </label>
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={formState.llmEnabled}
+                      onChange={(e) => updateForm('llmEnabled', e.target.checked)}
+                    />
+                    LLM Semantic Diff + Validator (gigacode :8765)
+                  </label>
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={!formState.verifySsl}
+                      onChange={(e) => updateForm('verifySsl', !e.target.checked)}
+                    />
+                    Игнорировать самоподписанный SSL
+                  </label>
+                  <label className="check-item">
+                    <input
+                      type="checkbox"
+                      checked={formState.allowMutating}
+                      onChange={(e) => updateForm('allowMutating', e.target.checked)}
+                    />
+                    Реплей POST/PUT с телами из HAR (только staging!)
+                  </label>
+                </div>
               </div>
-            </div>
-            <div className="subtext">
-              Укажите base_url, сертификаты (TLS/mTLS), куки/заголовки ролей (admin, user, unauth) и ваш внутренний OpenAI-compatible API.
-            </div>
-            <textarea
-              className="yaml-editor"
-              value={configYaml}
-              onChange={(e) => setConfigYaml(e.target.value)}
-              spellCheck={false}
-            />
+            ) : (
+              <>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <label className="btn btn-sm file-btn">
+                    Прикрепить admin.har
+                    <input type="file" accept=".har,.json" onChange={(e) => handleHarUpload('admin', e)} />
+                  </label>
+                  <label className="btn btn-sm file-btn">
+                    Прикрепить user.har
+                    <input type="file" accept=".har,.json" onChange={(e) => handleHarUpload('user', e)} />
+                  </label>
+                  {Object.entries(harFiles).map(([role, item]) => (
+                    <span key={role} className="pill pill-ok">
+                      {role}: {item.filename} ({item.summary.endpoints_count} API)
+                    </span>
+                  ))}
+                </div>
+                <textarea
+                  className="yaml-editor"
+                  value={configYaml}
+                  onChange={(e) => setConfigYaml(e.target.value)}
+                  spellCheck={false}
+                />
+              </>
+            )}
+
             {launchError && <div style={{ color: '#fca5a5', fontSize: 12 }}>{launchError}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={() => setShowNewModal(false)}>
