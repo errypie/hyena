@@ -27,8 +27,10 @@ roles:
   - name: "admin"
     privilege_level: 100
     description: "Администратор системы"
-    cookies:
-      session_id: "PUT_ADMIN_SESSION_COOKIE_HERE"
+    # Можно вставить строку Cookie прямо из DevTools (Network -> Request Headers -> Cookie)
+    # Через `|-` можно вставлять даже строки с кавычками, двоеточиями и префиксом `Cookie:`
+    cookies: |-
+      session_id=PUT_ADMIN_SESSION_COOKIE_HERE; csrf_token=PUT_CSRF_HERE
     headers: {}
     client_cert_path: null
     client_key_path: null
@@ -36,8 +38,8 @@ roles:
   - name: "user"
     privilege_level: 10
     description: "Обычный пользователь"
-    cookies:
-      session_id: "PUT_USER_SESSION_COOKIE_HERE"
+    cookies: |-
+      session_id=PUT_USER_SESSION_COOKIE_HERE; csrf_token=PUT_CSRF_HERE
     headers: {}
 
   - name: "unauth"

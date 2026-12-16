@@ -37,20 +37,26 @@ class RoleConfig(BaseModel):
     name: str
     privilege_level: int = 10
     description: str = ""
-    cookies: Union[Dict[str, str], str] = Field(default_factory=dict)
+    cookies: Optional[Union[Dict[str, str], str]] = Field(default_factory=dict)
     headers: Dict[str, str] = Field(default_factory=dict)
     client_cert_path: Optional[str] = None
     client_key_path: Optional[str] = None
 
     def normalized_cookies(self) -> Dict[str, str]:
+        if not self.cookies:
+            return {}
         if isinstance(self.cookies, dict):
-            return {str(k): str(v) for k, v in self.cookies.items()}
+            return {str(k).strip(): str(v).strip() for k, v in self.cookies.items() if str(k).strip()}
+        raw = " ".join(self.cookies.strip().splitlines()).strip()
+        if raw.lower().startswith("cookie:"):
+            raw = raw.split(":", 1)[1].strip()
         parsed: Dict[str, str] = {}
-        for part in self.cookies.split(";"):
+        for part in raw.split(";"):
             part = part.strip()
             if "=" in part:
                 k, v = part.split("=", 1)
-                parsed[k.strip()] = v.strip()
+                if k.strip():
+                    parsed[k.strip()] = v.strip()
         return parsed
 
 
