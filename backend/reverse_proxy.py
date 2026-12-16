@@ -18,7 +18,9 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from .collector import LiveTrafficCollector
-from .proxy_redirects import BlockedRedirect, http_origin, local_location, local_refresh, meta_refreshes
+from .proxy_redirects import (
+    BlockedRedirect, direct_sign_in_home, http_origin, local_location, local_refresh, meta_refreshes,
+)
 from .redirect_notice import www_notice
 
 HOP_BY_HOP_HEADERS = {
@@ -158,6 +160,26 @@ class BuiltinReverseProxyManager:
             except Exception as exc:
                 return PlainTextResponse(f"Hyena Reverse Proxy upstream error: {type(exc).__name__}", status_code=502)
 
+            # Keep sign-in redirects out of the collector and start a fresh
+            # browser navigation to the site, without the upstream response.
+            code = upstream_resp.status_code
+            locations = upstream_resp.headers.get_list("location")
+            if (
+                code in REDIRECT_STATUSES and len(locations) == 1
+                and "refresh" not in upstream_resp.headers
+                and request.method == "GET"
+                and request.headers.get("sec-fetch-dest") == "document"
+                and request.headers.get("sec-fetch-mode", "navigate") == "navigate"
+            ):
+                home = direct_sign_in_home(self.target_origin, locations[0])
+                if home:
+                    self._note_navigation(role_name, code, "direct_login")
+                    return Response(status_code=303, headers={
+                        "Location": home,
+                        "Referrer-Policy": "no-referrer",
+                        "Cache-Control": "no-store",
+                    })
+
             resp_ct = upstream_resp.headers.get("content-type", "")
             raw_resp_bytes = upstream_resp.content or b""
             resp_text_original = ""
@@ -188,13 +210,11 @@ class BuiltinReverseProxyManager:
 
             # Only browser redirects can change navigation. For example, a 201
             # Location describes a resource and must not change the proxy target.
-            code = upstream_resp.status_code
             overrides = {}
             source = ""
             try:
                 if code in REDIRECT_STATUSES and "location" in upstream_resp.headers:
                     source = "Location"
-                    locations = upstream_resp.headers.get_list("location")
                     if len(locations) != 1:
                         raise BlockedRedirect("invalid")
                     overrides["location"] = local_location(locations[0], self.target_origin, proxy_origin)

@@ -1,6 +1,6 @@
 """Limits on browser navigation from the built-in proxy. Never log redirect URLs."""
 import re
-from typing import Iterator, Tuple
+from typing import Iterator, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup, SoupStrainer
@@ -23,6 +23,36 @@ def http_origin(url: str) -> Tuple[str, str, int]:
     if port is None:
         port = 443 if parts.scheme == "https" else 80
     return parts.scheme, parts.hostname, port
+
+
+def direct_sign_in_home(target: str, location: str) -> Optional[str]:
+    """Restart likely external sign-ins on the configured site, outside the proxy.
+
+    The hint only opts out of proxying. It never grants access to the named
+    host, and no part of the sign-in URL is copied into the browser response.
+    """
+    location = location.strip()
+    if not target.startswith("https://") or re.search(r"[\\\x00-\x20\x7f]", location):
+        return None
+    absolute = "https:" + location if location.startswith("//") else location
+    try:
+        _, site, _ = http_origin(target)
+        scheme, host, _ = http_origin(absolute)
+    except BlockedRedirect:
+        return None
+    if scheme != "https" or site == host:
+        return None
+    if host.split(".", 1)[0] not in {"sso", "login", "auth", "idp", "accounts"} and not re.search(
+        r"/(?:sso|saml2?|signin|login|adfs|oauth2?/authorize|openid-connect/auth)(?:/|$)",
+        urlsplit(absolute).path, re.I,
+    ):
+        return None
+    # Only use a configured HTTPS authority. An explicit empty fragment prevents
+    # the browser from inheriting a fragment from the localhost address.
+    origin = urlsplit(target)
+    if not origin.netloc.isascii() or "%" in origin.netloc:
+        return None
+    return f"https://{origin.netloc}/#"
 
 
 def local_location(value: str, target: str, local: str) -> str:

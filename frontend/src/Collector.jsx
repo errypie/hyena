@@ -2,6 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { Empty, Icon, when } from './ui';
 import { readJson } from './requests';
 
+function navigationLabel(source, reason) {
+  if (source === 'direct_login') return 'Возможный вход через SSO · Переход на сайт вне Hyena';
+  if (source === 'document') return 'Ответ на запрос страницы без HTTP-перехода';
+  return `${source} · ${reason || 'В пределах стенда'}`;
+}
+
 function ProxyNavigation({ events }) {
   const recent = (events || []).filter(event => event?.source);
   if (!recent.length) return null;
@@ -13,12 +19,16 @@ function ProxyNavigation({ events }) {
         {recent.map(({ role, status_code, source, blocked_reason }, index) => (
           <li key={index} className={blocked_reason ? 'warn' : 'muted'}>
             <span className="mono">{role} · HTTP {status_code}</span>
-            {source === 'document'
-              ? ' · Ответ на запрос страницы без HTTP-перехода'
-              : ` · ${source} · ${blocked_reason || 'В пределах стенда'}`}
+            {' · '}{navigationLabel(source, blocked_reason)}
           </li>
         ))}
       </ol>
+      {last.source === 'direct_login' && (
+        <p className="meta" role="status">
+          Браузер открывает главную страницу стенда напрямую по HTTPS.
+          Вход и дальнейшая работа в этой вкладке проходят вне Hyena.
+        </p>
+      )}
       {last.blocked_reason && (
         <p className="meta" role="status">
           Переход остановлен. Сверьте протокол, имя хоста и порт с основным адресом стенда.
@@ -224,8 +234,8 @@ export function Collector({ onStarted }) {
           </button>
         </div>
         <p className="meta">
-          Укажите основной адрес стенда с протоколом и портом. Встроенный прокси останавливает
-          HTTP-переходы, если меняется хост, протокол или порт.
+          Укажите основной адрес стенда с протоколом и портом. При переходе на внешний сервис
+          входа браузер может открыть сайт напрямую. В этой вкладке сбор трафика прекратится.
         </p>
 
         <div className="form-grid">

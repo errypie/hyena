@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import httpx
 from bs4 import BeautifulSoup
 
-from backend.proxy_redirects import BlockedRedirect, local_location
+from backend.proxy_redirects import BlockedRedirect, direct_sign_in_home, local_location
 from backend.reverse_proxy import BuiltinReverseProxyManager
 
 
@@ -14,6 +14,29 @@ LOCAL = "http://localhost:8081"
 
 
 class RedirectPolicyTests(unittest.TestCase):
+    def test_external_login_only_returns_the_configured_https_home(self):
+        for location in (
+            "https://sso.example.test/start?state=SECRET",
+            "//idp.example.test/start",
+            "https://identity.test/tenant/oauth2/authorize?next=SECRET",
+            "https://identity.test/realm/protocol/openid-connect/auth",
+            "https://identity.test/SAML2/SSO",
+        ):
+            with self.subTest(location=location):
+                self.assertEqual(direct_sign_in_home(TARGET, location), TARGET + "/#")
+        for location in (
+            "https://another.test/main?next=/login",
+            "https://another.test/not-login",
+            "http://sso.example.test/",
+            "https://user@sso.example.test/",
+            "https://sso.example.test:bad/",
+            "/login",
+            TARGET + "/sso",
+        ):
+            with self.subTest(location=location):
+                self.assertIsNone(direct_sign_in_home(TARGET, location))
+        self.assertIsNone(direct_sign_in_home("http://site.test", "https://sso.example.test/"))
+
     def test_relative_paths_and_exact_origin(self):
         for value in ("/main", "../next", "?page=2", "#top"):
             self.assertEqual(local_location(value, TARGET, LOCAL), value)
@@ -107,6 +130,48 @@ class ProxyNavigationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(link["href"], homepage)
                 self.assertIn("noreferrer", link["rel"])
                 self.assertEqual(link["target"], "_blank")
+
+    async def test_document_exits_proxy_before_login_is_recorded(self):
+        self.responses.extend([
+            httpx.Response(302, headers={"Location": "/main"}),
+            httpx.Response(302, headers={
+                "Location": "https://sso.example.test/start?state=SECRET#SECRET",
+                "Set-Cookie": "example=SECRET",
+            }, text="SECRET"),
+        ])
+        headers = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        first = await self.browser.get("/", headers=headers)
+        self.assertEqual(first.headers["location"], "/main")
+        response = await self.browser.get(first.headers["location"], headers=headers)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], TARGET + "/#")
+        self.assertEqual(response.headers["referrer-policy"], "no-referrer")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertFalse(response.content)
+        self.assertEqual(self.calls, [TARGET + "/", TARGET + "/main"])
+        self.proxy.collector.ingest_events.assert_called_once()
+        self.assertEqual(self.proxy.status()["recent_redirects"][-1]["source"], "direct_login")
+        self.assertNotIn("SECRET", str(self.proxy.status()))
+        self.assertNotIn("sso.example.test", str(self.proxy.status()))
+
+    async def test_no_external_login_navigation_for_forms_frames_or_ambiguous_responses(self):
+        location = ("Location", "https://login.example.test/start")
+        for method, dest, mode, extra in (
+            ("POST", "document", "navigate", []),
+            ("GET", "iframe", "navigate", []),
+            ("GET", "empty", "cors", []),
+            ("GET", "document", "cors", []),
+            ("GET", "document", "navigate", [("Location", "/main")]),
+            ("GET", "document", "navigate", [("Refresh", "0")]),
+        ):
+            with self.subTest(method=method, dest=dest, mode=mode, extra=extra):
+                self.responses.append(httpx.Response(307, headers=[location, *extra]))
+                response = await self.browser.request(method, "/main", headers={
+                    "Sec-Fetch-Dest": dest, "Sec-Fetch-Mode": mode,
+                })
+                self.assertEqual(response.status_code, 502)
+                self.assertNotIn("location", response.headers)
 
     async def test_www_notice_is_limited_to_browser_navigation(self):
         self.proxy.target_origin = "https://example.test"
