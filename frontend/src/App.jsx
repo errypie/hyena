@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 
 import { Workspace, History, Journal, Welcome } from './Workspace';
+import { Collector } from './Collector';
 import { Matrix, RowDetails } from './Matrix';
 import ScanDialog from './ScanDialog';
 import { Empty, Icon } from './ui';
@@ -8,7 +9,7 @@ import { historyPage, isActive, readJson } from './requests';
 
 function currentPage() {
   const route = window.location.hash.slice(1);
-  return ['history', 'log'].includes(route) ? route : 'map';
+  return ['collector', 'history', 'log'].includes(route) ? route : 'map';
 }
 
 function parseHeadersInput(raw) {
@@ -81,7 +82,11 @@ export default function App() {
     adminHeaders: '',
     userCookie: '',
     userHeaders: '',
+    user_bCookie: '',
+    user_bHeaders: '',
     includeUnauth: true,
+    checkIdor: true,
+    useCollector: false,
     usePlaywrightSpa: false,
     chainApiResponses: true,
     parseJsChunks: true,
@@ -302,6 +307,9 @@ export default function App() {
         if (roleName === 'user' && !next.userCookie && info.cookie_string) {
           next.userCookie = info.cookie_string;
         }
+        if (roleName === 'user_b' && !next.user_bCookie && info.cookie_string) {
+          next.user_bCookie = info.cookie_string;
+        }
         const hdrLines = Object.entries(info.extracted_headers || {})
           .map(([k, v]) => `${k}: ${v}`)
           .join('\n');
@@ -310,6 +318,9 @@ export default function App() {
         }
         if (roleName === 'user' && !next.userHeaders && hdrLines) {
           next.userHeaders = hdrLines;
+        }
+        if (roleName === 'user_b' && !next.user_bHeaders && hdrLines) {
+          next.user_bHeaders = hdrLines;
         }
         return next;
       });
@@ -350,12 +361,22 @@ export default function App() {
       {
         name: 'user',
         privilege_level: 10,
-        description: 'Обычный пользователь',
+        description: 'Пользователь А',
         cookies: formState.userCookie,
         headers: parseHeadersInput(formState.userHeaders),
         extract_auth_from_har: true,
       },
     ];
+    if (formState.user_bCookie.trim() || formState.user_bHeaders.trim() || harFiles.user_b) {
+      roleList.push({
+        name: 'user_b',
+        privilege_level: 10,
+        description: 'Пользователь Б (IDOR)',
+        cookies: formState.user_bCookie,
+        headers: parseHeadersInput(formState.user_bHeaders),
+        extract_auth_from_har: true,
+      });
+    }
     if (formState.includeUnauth) {
       roleList.push({
         name: 'unauth',
@@ -405,6 +426,7 @@ export default function App() {
       },
       replay: {
         allow_mutating_methods: formState.allowMutating,
+        check_idor: formState.checkIdor,
         blocked_path_keywords: ['logout', 'signout', 'logoff', 'log-out', 'sign-out', 'kill-session', 'revoke-session', 'delete-account', 'reset-db'],
         requests_per_second: Number(formState.rps) || 15,
         concurrency: 8,
@@ -441,8 +463,8 @@ export default function App() {
 
       const body =
         modalTab === 'form'
-          ? { config: buildConfigFromForm(), har_uploads: harPayload }
-          : { config_yaml: configYaml, har_uploads: harPayload };
+          ? { config: buildConfigFromForm(), har_uploads: harPayload, use_collector: Boolean(formState.useCollector) }
+          : { config_yaml: configYaml, har_uploads: harPayload, use_collector: Boolean(formState.useCollector) };
 
       const res = await fetch('/api/scans', {
         method: 'POST',
@@ -505,7 +527,8 @@ export default function App() {
       {error && !unavailable && <div role="alert" className="card notice split">
         <span>{error}. Показаны последние доступные данные.</span>{refresh}
       </div>}
-      {unavailable ? <Empty title={error} icon="pulse"><p>Проверьте соединение с сервером Hyena.</p>{refresh}</Empty>
+      {unavailable && page !== 'collector' ? <Empty title={error} icon="pulse"><p>Проверьте соединение с сервером Hyena.</p>{refresh}</Empty>
+        : page === 'collector' ? <Collector onStarted={(sid) => { setRecentRevision(n => n + 1); selectScan(sid); }} />
         : loading || (page !== 'history' && selectedScanId && !scan) ?
           <div className="card skeleton" role="status" aria-label="Загрузка" />
         : page === 'history' ? <History onSelect={selectScan} onNew={openNew} />

@@ -5,6 +5,7 @@ import mapImage from './map.svg';
 
 const pages = [
   ['map', 'Карта API', 'map'],
+  ['collector', 'Сбор трафика', 'code'],
   ['history', 'История сканов', 'layers'],
   ['log', 'Журнал', 'pulse'],
 ];

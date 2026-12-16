@@ -10,6 +10,7 @@ from .crawler import discover_from_crawl
 from .fuzzer import calibrate_soft_404, run_directory_fuzzer
 from .har_importer import parse_har_data, parse_har_file
 from .http_client import RoleHttpClientPool
+from .idor_engine import run_horizontal_idor_phase
 from .llm_agents import LLMAgentSuite
 from .storage import Storage
 
@@ -456,15 +457,16 @@ async def run_scan_pipeline(
     config: AppConfig,
     storage: Storage,
     har_uploads: Optional[Dict[str, Dict[str, Any]]] = None,
+    collector_snapshot: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Full background scan workflow:
-    0. HAR import + auto-auth extraction
+    0. Live Collector / HAR import + auto-auth extraction + per-role concrete URL tracking
     1. Pre-flight session check + Crawl + JS Lazy-Chunk Mining + API Chaining + Playwright SPA
     2. Multi-level recursive contextual directory & API fuzzing
     3. Cross-Role Replay Matrix (immutable pinned Cookie headers, per-role request transcript)
     4. Parallel Always-Analyze LLM Semantic Diff (Qwen Serve :4170 priority -> GigaCode :8765)
-    5. Adversarial Validator Skeptic + Session-Expiry Diagnostics
+    5. Adversarial Validator + Horizontal IDOR / BOLA Cross-Ownership Engine (User A <-> User B)
     """
 
     def log(msg: str, level: str = "INFO") -> None:
@@ -474,8 +476,55 @@ async def run_scan_pipeline(
     allowed_hosts = set(config.target.resolved_allowed_hosts())
     roles_desc = config.sorted_roles_desc()
     js_hints = set()
+    # Track concrete URLs observed per role for Horizontal IDOR: (method, norm_path) -> {role_name: concrete_url}
+    role_concrete_urls: Dict[Tuple[str, str], Dict[str, str]] = {}
 
-    # ---------------- Phase 0: HAR Import ----------------
+    def _record_role_url(method: str, norm_path: str, role_name: str, concrete_url: str) -> None:
+        role_concrete_urls.setdefault((method.upper(), norm_path), {}).setdefault(role_name, concrete_url)
+
+    # ---------------- Phase 0A: Live Collector Snapshot (mitmproxy / Browser Recorder) ----------------
+    collector_imported = 0
+    if collector_snapshot:
+        c_auth = collector_snapshot.get("roles_auth") or {}
+        for role in roles_desc:
+            ra = c_auth.get(role.name)
+            if ra:
+                if not role.normalized_cookies() and ra.get("cookie_header"):
+                    role.cookies = ra["cookie_header"]
+                    log(f"[Collector] Подтянуты живые куки для роли '{role.name}'")
+                for hk, hv in (ra.get("headers") or {}).items():
+                    if not any(k.lower() == hk.lower() for k in role.headers):
+                        role.headers[hk] = hv
+
+        for hint in collector_snapshot.get("js_hints") or []:
+            js_hints.add(hint)
+
+        for ep in collector_snapshot.get("endpoints") or []:
+            for rname, rsample in (ep.get("role_samples") or {}).items():
+                if rsample.get("url"):
+                    _record_role_url(ep["method"], ep["normalized_path"], rname, rsample["url"])
+            first_role = (ep.get("discovered_by_roles") or [roles_desc[0].name])[0]
+            ep_id = storage.upsert_endpoint(
+                scan_id,
+                str(ep["method"]),
+                str(ep["normalized_path"]),
+                str(ep["sample_url"]),
+                str(ep.get("discovery_source") or "live-proxy"),
+                str(first_role),
+                list(ep.get("tags") or []),
+                sample_body=ep.get("sample_body"),
+                sample_content_type=ep.get("sample_content_type"),
+            )
+            for extra_r in (ep.get("discovered_by_roles") or [])[1:]:
+                storage.upsert_endpoint(
+                    scan_id, str(ep["method"]), str(ep["normalized_path"]),
+                    str(ep["sample_url"]), str(ep.get("discovery_source") or "live-proxy"), str(extra_r)
+                )
+            collector_imported += 1
+        if collector_imported:
+            log(f"[Collector] Импортировано {collector_imported} живых маршрутов из буфера трафика")
+
+    # ---------------- Phase 0B: HAR Import ----------------
     har_imported_count = 0
     for role in roles_desc:
         parsed_har: Optional[Dict[str, Any]] = None
@@ -508,6 +557,7 @@ async def run_scan_pipeline(
             js_hints.add(hint)
 
         for ep in parsed_har["endpoints"]:
+            _record_role_url(str(ep["method"]), str(ep["normalized_path"]), role.name, str(ep["sample_url"]))
             storage.upsert_endpoint(
                 scan_id,
                 str(ep["method"]),
@@ -543,6 +593,12 @@ async def run_scan_pipeline(
             discovered, crawl_js_hints = await discover_from_crawl(config, pool, log)
             js_hints.update(crawl_js_hints)
             for ep in discovered:
+                _record_role_url(
+                    str(ep["method"]),
+                    str(ep["normalized_path"]),
+                    str(ep["discovered_by_role"]),
+                    str(ep["sample_url"]),
+                )
                 storage.upsert_endpoint(
                     scan_id,
                     str(ep["method"]),
@@ -555,7 +611,7 @@ async def run_scan_pipeline(
                     sample_content_type=ep.get("sample_content_type"),
                 )
             log(f"[Phase 1] После краулинга и HAR в карте API: {len(storage.get_endpoints(scan_id))} уникальных эндпоинтов")
-        elif har_imported_count == 0:
+        elif har_imported_count == 0 and collector_imported == 0:
             for sp in config.target.seed_paths:
                 url = config.target.base_url + "/" + sp.lstrip("/")
                 storage.upsert_endpoint(scan_id, "GET", sp if sp.startswith("/") else "/" + sp, url, "seed", roles_desc[0].name)
@@ -796,6 +852,25 @@ async def run_scan_pipeline(
 
         await asyncio.gather(*[_analyze_one(ep) for ep in all_endpoints])
 
+        # ---------------- Phase 6: Horizontal IDOR / BOLA Cross-Ownership Engine ----------------
+        idor_found = 0
+        if config.replay.check_idor:
+            storage.update_scan(scan_id, phase="idor_testing", progress=95)
+            idor_found = await run_horizontal_idor_phase(
+                scan_id=scan_id,
+                config=config,
+                roles_desc=roles_desc,
+                replayed_map=replayed_map,
+                role_concrete_urls=role_concrete_urls,
+                pool=pool,
+                llm=llm,
+                storage=storage,
+                classify_fn=_classify_single_response,
+                soft404_hashes=soft404_hashes,
+                log=log,
+            )
+            counters["anomalies"] += idor_found
+
         # Warn clearly if one of the roles had widespread auth failures across the scan
         total_replayed = max(1, len(replayed_map))
         for rname, fails in role_auth_failures.items():
@@ -807,9 +882,10 @@ async def run_scan_pipeline(
                 )
 
         stats = {
-            "total_endpoints": len(all_endpoints),
+            "total_endpoints": len(storage.get_endpoints(scan_id)),
             "replayed_endpoints": len(replayed_map),
             "anomalies_found": counters["anomalies"],
+            "idor_found": idor_found,
             "needs_review": counters["review"],
             "not_found_filtered": counters["not_found"],
             "llm_analyses": counters["llm_calls"],

@@ -108,6 +108,8 @@ class FuzzingConfig(BaseModel):
 
 class ReplayConfig(BaseModel):
     allow_mutating_methods: bool = False
+    # Проверка горизонтального доступа к чужим объектам (IDOR / BOLA: User A <-> User B)
+    check_idor: bool = True
     blocked_path_keywords: List[str] = Field(
         default_factory=lambda: [
             "logout",

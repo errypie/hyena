@@ -12,6 +12,8 @@ function Attachment({ role, file, onUpload }) {
 }
 
 const options = [
+  ['checkIdor', 'Горизонтальный IDOR / BOLA (чужие ID объектов)'],
+  ['useCollector', 'Подтянуть трафик и куки из буфера mitmproxy'],
   ['usePlaywrightSpa', 'Playwright для SPA (кликает меню, вкладки, строки)'],
   ['chainApiResponses', 'Цепочечный обход API по ID из JSON-ответов'],
   ['parseJsChunks', 'Анализ JS-чанков (Webpack/Vite)'],
@@ -50,13 +52,17 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
             {field('allowedHosts', 'Дополнительные хосты через запятую', 'api.staging.internal.local')}
           </div>
         </section>
-        {['admin', 'user'].map(role => <section key={role} className="card role-card">
+        {[
+          ['admin', 'Администратор', 100],
+          ['user', 'Пользователь А', 10],
+          ['user_b', 'Пользователь Б (для IDOR · опционально)', 10],
+        ].map(([role, title, lvl]) => <section key={role} className="card role-card">
           <div className="split">
-            <h3>{role === 'admin' ? 'Администратор' : 'Пользователь'} <span className="meta mono">{role} · {role === 'admin' ? 100 : 10}</span></h3>
+            <h3>{title} <span className="meta mono">{role} · {lvl}</span></h3>
             {attachment(role)}
           </div>
           <div className="form-grid">
-            {field(role + 'Cookie', 'Cookie', '', 'textarea')}
+            {field(role + 'Cookie', 'Cookie', role === 'user_b' ? 'Оставьте пустым, если проверяете только 2 роли' : '', 'textarea')}
             {field(role + 'Headers', 'Дополнительные заголовки', 'По одному на строку', 'textarea')}
           </div>
         </section>)}

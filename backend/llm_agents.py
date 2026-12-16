@@ -619,6 +619,62 @@ Respond STRICTLY as valid JSON:
             return None
         return None
 
+    # ---------------- Agent 4: Horizontal IDOR / BOLA Ownership Verifier ----------------
+
+    async def analyze_idor_probe(
+        self,
+        *,
+        endpoint_path: str,
+        owner_role: str,
+        tester_role: str,
+        owner_url: str,
+        owner_body: str,
+        tester_body: str,
+        tester_self_body: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Verify whether `tester_role` genuinely read `owner_role`'s private object (IDOR/BOLA)."""
+        if not self.is_ready:
+            return None
+
+        system_prompt = """You are an Application Security BOLA / IDOR Verification Specialist.
+We tested object-level authorization by requesting a concrete resource owned by `owner_role` using the session of `tester_role`.
+
+Determine if this is a REAL Horizontal IDOR / BOLA issue (`is_idor: true`) or a False Positive (`is_idor: false`):
+- `is_idor: false` if the response is a soft-404 ("Страница не найдена", SPA HTML shell), soft-403/error JSON, login page, public/shared reference data (catalogs, public news, currencies, common dictionary), OR if `tester_body` simply returned `tester_role`'s OWN data (ignoring the ID in the URL).
+- `is_idor: true` ONLY if `tester_body` contains private/user-specific business data belonging to `owner_role` (orders, documents, profile details, tickets, invoices, settings, PII).
+
+Respond STRICTLY as valid JSON:
+{
+  "is_idor": true,
+  "severity": "critical | high | medium",
+  "confidence": 0.0,
+  "user_hint": "Конкретная подсказка аналитику на русском (1 предложение).",
+  "explanation": "Краткое объяснение на русском (2-3 предложения), какие именно данные владельца утекли.",
+  "evidence": "Конкретные поля/значения из ответа, подтверждающие утечку чужого объекта."
+}"""
+
+        max_c = max(700, self.config.max_body_chars_for_llm // 3)
+        user_payload = {
+            "endpoint_template": endpoint_path,
+            "tested_object_url": owner_url,
+            "owner_role": owner_role,
+            "tester_role": tester_role,
+            "owner_response_snippet": owner_body[:max_c],
+            "tester_response_on_owner_object": tester_body[:max_c],
+            "tester_response_on_own_object_baseline": tester_self_body[:max_c] if tester_self_body else None,
+        }
+        try:
+            parsed = await self._chat_json(
+                self.resolved_reasoning_model,
+                system_prompt,
+                json.dumps(user_payload, ensure_ascii=False),
+            )
+            if isinstance(parsed, dict) and "is_idor" in parsed:
+                return parsed
+        except Exception:
+            return None
+        return None
+
 
 async def probe_all_llm_services(
     qwen_url: str = "http://127.0.0.1:4170",

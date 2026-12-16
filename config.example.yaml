@@ -37,10 +37,18 @@ roles:
 
   - name: "user"
     privilege_level: 10
-    description: "Обычный пользователь"
+    description: "Пользователь А"
     cookies: |-
-      session_id=PUT_USER_SESSION_COOKIE_HERE; csrf_token=PUT_CSRF_HERE
+      session_id=PUT_USER_A_SESSION_COOKIE_HERE; csrf_token=PUT_CSRF_HERE
     headers: {}
+
+  # Опционально: второй обычный пользователь того же уровня (10) для проверки горизонтального IDOR (User A <-> User B)
+  # - name: "user_b"
+  #   privilege_level: 10
+  #   description: "Пользователь Б (IDOR)"
+  #   cookies: |-
+  #     session_id=PUT_USER_B_SESSION_COOKIE_HERE
+  #   headers: {}
 
   - name: "unauth"
     privilege_level: 0
@@ -78,6 +86,8 @@ fuzzing:
 replay:
   # Безопасный режим: только GET/HEAD/OPTIONS. Ставьте true только на изолированном стенде!
   allow_mutating_methods: false
+  # Проверка горизонтального доступа к чужим объектам (IDOR / BOLA)
+  check_idor: true
   blocked_path_keywords:
     - "logout"
     - "signout"

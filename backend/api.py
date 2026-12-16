@@ -15,7 +15,8 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .diagnostics import MESSAGES
-from .config import AppConfig, LLMConfig, load_config_from_yaml_str
+from .collector import LiveTrafficCollector, run_visible_browser_recorder
+from .config import AppConfig, LLMConfig, RoleConfig, TargetConfig, TLSConfig, load_config_from_yaml_str
 from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite, probe_all_llm_services
 from .rbac_engine import run_scan_pipeline
@@ -25,6 +26,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 storage: Optional[Storage] = None
+live_collector = LiveTrafficCollector()
 _running_tasks: Dict[str, asyncio.Task] = {}
 _stopping: Dict[str, str] = {}
 # Retry only the terminal status write, never the work itself.
@@ -123,6 +125,27 @@ class StartScanRequest(BaseModel):
     config: Optional[Dict[str, Any]] = None
     # role_name -> raw HAR JSON string (uploaded from DevTools via Web UI)
     har_uploads: Optional[Dict[str, str]] = None
+    use_collector: bool = False
+
+
+class CollectorIngestRequest(BaseModel):
+    events: list = []
+    role: Optional[str] = None
+
+
+class BrowserRecordRequest(BaseModel):
+    target_url: str
+    role: str = "admin"
+    max_seconds: int = 300
+
+
+class CollectorStartScanRequest(BaseModel):
+    target_name: str = "Live Proxy Scan"
+    base_url: Optional[str] = None
+    crawl_enabled: bool = False
+    fuzzing_enabled: bool = True
+    check_idor: bool = True
+    llm_provider: str = "auto"
 
 
 class InspectHarRequest(BaseModel):
@@ -234,10 +257,100 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
     store = get_store()
     store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
 
-    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, store, har_uploads=parsed_har_uploads))
+    snap = live_collector.export_for_scan() if req.use_collector else None
+    task = asyncio.create_task(
+        run_scan_pipeline(scan_id, cfg, store, har_uploads=parsed_har_uploads, collector_snapshot=snap)
+    )
     _running_tasks[scan_id] = task
     task.add_done_callback(lambda done: task_done(scan_id, done, store))
 
+    return {"scan_id": scan_id, "status": "queued"}
+
+
+# ---------------- Live Traffic Collector (mitmproxy reverse-bridge & visible browser recorder) ----------------
+
+@app.post("/api/collector/ingest")
+async def collector_ingest(req: CollectorIngestRequest) -> Dict[str, Any]:
+    if not isinstance(req.events, list):
+        raise HTTPException(400, "CONFIG_INVALID")
+    accepted = live_collector.ingest_events(
+        [e for e in req.events if isinstance(e, dict)],
+        explicit_role=req.role,
+    )
+    return {"status": "ok", "accepted": accepted}
+
+
+@app.get("/api/collector/status")
+async def collector_status() -> Dict[str, Any]:
+    return live_collector.public_status()
+
+
+@app.post("/api/collector/clear")
+async def collector_clear() -> Dict[str, str]:
+    live_collector.reset()
+    return {"status": "cleared"}
+
+
+@app.post("/api/collector/browser-record")
+async def collector_browser_record(req: BrowserRecordRequest) -> Dict[str, Any]:
+    url = req.target_url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "CONFIG_INVALID")
+    try:
+        return await run_visible_browser_recorder(
+            target_url=url,
+            role_name=req.role.strip() or "admin",
+            collector=live_collector,
+            max_seconds=max(30, min(900, req.max_seconds)),
+        )
+    except Exception:
+        raise HTTPException(503, "SERVICE_UNAVAILABLE") from None
+
+
+@app.post("/api/collector/start-scan")
+async def collector_start_scan(req: CollectorStartScanRequest) -> Dict[str, Any]:
+    snap = live_collector.export_for_scan()
+    base_url = (req.base_url or snap.get("inferred_base_url") or "").strip()
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "CONFIG_INVALID")
+
+    roles_auth = snap.get("roles_auth") or {}
+    priv_defaults = {"admin": 100, "user": 10, "user_a": 10, "user_b": 10}
+    roles_cfg = []
+    for rname, rdata in roles_auth.items():
+        roles_cfg.append(
+            RoleConfig(
+                name=rname,
+                privilege_level=priv_defaults.get(rname.lower(), 10),
+                cookies=rdata.get("cookie_header") or "",
+                headers=rdata.get("headers") or {},
+            )
+        )
+    if not any(r.name == "admin" for r in roles_cfg) and not roles_cfg:
+        raise HTTPException(400, "CONFIG_INVALID")
+    roles_cfg.append(RoleConfig(name="unauth", privilege_level=0))
+
+    cfg = AppConfig(
+        target=TargetConfig(
+            name=req.target_name.strip() or base_url,
+            base_url=base_url,
+            allowed_hosts=snap.get("observed_hosts") or [],
+        ),
+        tls=TLSConfig(verify_ssl=False),
+        roles=roles_cfg,
+    )
+    cfg.crawl.enabled = req.crawl_enabled
+    cfg.fuzzing.enabled = req.fuzzing_enabled
+    cfg.replay.check_idor = req.check_idor
+    cfg.llm.provider = req.llm_provider
+
+    scan_id = uuid.uuid4().hex[:12]
+    store = get_store()
+    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
+
+    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, store, collector_snapshot=snap))
+    _running_tasks[scan_id] = task
+    task.add_done_callback(lambda done: task_done(scan_id, done, store))
     return {"scan_id": scan_id, "status": "queued"}
 
 
