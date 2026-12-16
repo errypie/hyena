@@ -7,7 +7,7 @@ from urllib.parse import urljoin
 
 from .config import AppConfig, RoleConfig
 from .crawler import discover_from_crawl
-from .fuzzer import run_directory_fuzzer
+from .fuzzer import calibrate_soft_404, run_directory_fuzzer
 from .har_importer import parse_har_data, parse_har_file
 from .http_client import RoleHttpClientPool
 from .llm_agents import LLMAgentSuite
@@ -43,7 +43,11 @@ SENSITIVE_PATH_HINTS = (
 )
 
 
-def _classify_single_response(resp: Dict[str, Any]) -> Tuple[int, str, bool]:
+def _classify_single_response(
+    resp: Dict[str, Any],
+    soft404_hashes: Optional[set] = None,
+    endpoint_path: str = "",
+) -> Tuple[int, str, bool]:
     """
     Deterministic effective status classification for a single role response.
     Returns (effective_status, meaning, is_auth_failure).
@@ -67,10 +71,27 @@ def _classify_single_response(resp: Dict[str, Any]) -> Tuple[int, str, bool]:
         return 401, f"Редирект на вход ({resp.get('redirect_location')})", True
 
     body = (resp.get("body_preview") or "").strip()
+    bhash = resp.get("body_hash")
+
+    # Structural match against calibrated non-existent URL -> guaranteed SPA fallback / soft-404!
+    if (
+        status == 200
+        and soft404_hashes
+        and bhash in soft404_hashes
+        and endpoint_path not in ("/", "/index.html")
+    ):
+        return 404, "SPA-заглушка / Мягкий 404 (совпадает с несуществующим URL)", False
+
     if status == 200 and body:
         # Check soft-404 HTML/JSON ("200 OK" + "Страница не найдена")
-        if SOFT_404_PATTERNS.search(body[:2000]):
+        if SOFT_404_PATTERNS.search(body[:3000]):
             return 404, "Мягкий 404 (в теле 'Страница не найдена')", False
+
+        # Empty SPA HTML shell returned on an /api/... endpoint -> gateway fallback 404!
+        if body.startswith("[SPA HTML-оболочка") and any(
+            p in endpoint_path.lower() for p in ("/api/", "/v1/", "/v2/", "/rest/", "/graphql")
+        ):
+            return 404, "API вернул пустую SPA HTML-оболочку вместо JSON (404 fallback)", False
 
         # Check JSON error envelope like {"ok": false, "error": "Access denied"}
         if body.startswith("{"):
@@ -127,6 +148,7 @@ def evaluate_deterministic(
     endpoint: Dict[str, Any],
     roles_desc: List[RoleConfig],
     responses_by_role: Dict[str, Dict[str, Any]],
+    soft404_hashes: Optional[set] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """
     Fast deterministic RBAC evaluator (also populates per-role effective status & user hints).
@@ -139,7 +161,9 @@ def evaluate_deterministic(
     role_evals: Dict[str, Dict[str, Any]] = {}
     for r in roles_desc:
         resp = responses_by_role.get(r.name, {})
-        eff, meaning, is_auth_fail = _classify_single_response(resp)
+        eff, meaning, is_auth_fail = _classify_single_response(
+            resp, soft404_hashes=soft404_hashes, endpoint_path=path
+        )
         role_evals[r.name] = {
             "effective_status": eff,
             "meaning": meaning,
@@ -573,8 +597,10 @@ async def run_scan_pipeline(
             stats={"total_endpoints": len(all_endpoints)},
         )
 
-        # Re-verify sessions right before cross-role replay
+        # Re-verify sessions & calibrate structural Soft-404 / SPA-shell fingerprint before replay
         await _check_role_sessions(config, roles_desc, pool, log, "перед реплеем")
+        replay_soft404 = await calibrate_soft_404(config.target.base_url, roles_desc[0].name, pool)
+        soft404_hashes = replay_soft404.hashes
 
         # ---------------- Phase 3: Multi-Role Cross-Replay Matrix ----------------
         replayed_map: Dict[int, Dict[str, Dict[str, Any]]] = {}
@@ -619,7 +645,9 @@ async def run_scan_pipeline(
                     content_type=ep.get("sample_content_type") if method not in SAFE_METHODS else None,
                     max_preview_chars=max(4000, config.llm.max_body_chars_for_llm),
                 )
-                eff, meaning, _ = _classify_single_response(resp)
+                eff, meaning, _ = _classify_single_response(
+                    resp, soft404_hashes=soft404_hashes, endpoint_path=ep["normalized_path"]
+                )
                 resp["effective_status"] = eff
                 resp["effective_meaning"] = meaning
                 storage.save_role_response(scan_id, ep["id"], resp)
@@ -627,7 +655,9 @@ async def run_scan_pipeline(
             replayed_map[ep["id"]] = ep_resps
             # Save preliminary heuristic assessment IMMEDIATELY so the UI shows live codes, bodies & verdicts
             # during replay (45%->70%) instead of blank/RESULT_INCOMPLETE until Phase 4!
-            prelim_assessment, _ = evaluate_deterministic(ep, roles_desc, ep_resps)
+            prelim_assessment, _ = evaluate_deterministic(
+                ep, roles_desc, ep_resps, soft404_hashes=soft404_hashes
+            )
             storage.save_assessment(scan_id, ep["id"], prelim_assessment)
 
         batch_size = max(4, config.replay.concurrency)
@@ -675,11 +705,21 @@ async def run_scan_pipeline(
                 counters["done"] += 1
                 return
 
-            assessment, heuristic_wants_llm = evaluate_deterministic(ep, roles_desc, ep_resps)
+            assessment, heuristic_wants_llm = evaluate_deterministic(
+                ep, roles_desc, ep_resps, soft404_hashes=soft404_hashes
+            )
             ordered_snaps = [ep_resps[r.name] for r in roles_desc if r.name in ep_resps]
 
-            # Always analyze with LLM when always_analyze is True and LLM is online!
-            should_call_llm = llm.is_ready and (config.llm.always_analyze or heuristic_wants_llm)
+            # Skip wasting LLM calls on deterministically calibrated identical SPA-404 fallback shells!
+            is_calibrated_spa_404 = (
+                assessment["verdict"] == "OK_NOT_FOUND"
+                and "soft_or_hard_404_all_roles" in (assessment.get("deterministic_flags") or [])
+            )
+            should_call_llm = (
+                llm.is_ready
+                and not is_calibrated_spa_404
+                and (config.llm.always_analyze or heuristic_wants_llm)
+            )
             if should_call_llm:
                 async with llm_sem:
                     counters["llm_calls"] += 1

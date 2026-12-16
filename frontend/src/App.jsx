@@ -190,21 +190,32 @@ export default function App() {
     let safe = 0;
     let triaged = 0;
     let incomplete = 0;
+    let jsonOnly = 0;
     for (const r of rows) {
       if (r.human_decision) triaged++;
+      const hasJson = Object.values(r.responses || {}).some(
+        (rr) => (rr.content_type || '').toLowerCase().includes('json') || Boolean(rr.json_schema_summary)
+      );
+      if (hasJson) jsonOnly++;
       if (r.result_code) { incomplete++; continue; }
       const v = r.assessment?.verdict;
       if (v === 'VULNERABLE_BFLA' || v === 'VULNERABLE_UNAUTH' || v === 'POTENTIAL_IDOR') anomalies++;
       else if (v === 'SUSPICIOUS_REVIEW' || v === 'SESSION_EXPIRED') review++;
       else if (v === 'OK_PROTECTED' || v === 'OK_PUBLIC' || v === 'OK_NOT_FOUND') safe++;
     }
-    return { total: rows.length, anomalies, review, safe, triaged, incomplete };
+    return { total: rows.length, anomalies, review, safe, triaged, incomplete, jsonOnly };
   }, [rows]);
 
   const filteredRows = useMemo(() => {
     const running = isActive(scan);
     const list = rows.filter((r) => {
       const v = r.result_code ? '' : r.assessment?.verdict || '';
+      if (filterMode === 'json') {
+        const hasJson = Object.values(r.responses || {}).some(
+          (rr) => (rr.content_type || '').toLowerCase().includes('json') || Boolean(rr.json_schema_summary)
+        );
+        if (!hasJson) return false;
+      }
       if (filterMode === 'anomalies' && !['VULNERABLE_BFLA', 'VULNERABLE_UNAUTH', 'POTENTIAL_IDOR'].includes(v)) {
         return false;
       }

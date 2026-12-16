@@ -4,6 +4,8 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse
 
+from bs4 import BeautifulSoup
+
 STATIC_EXTENSIONS = {
     ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
     ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map", ".mp4", ".mp3",
@@ -231,3 +233,157 @@ def summarize_json_structure(text: str, max_depth: int = 3) -> Optional[str]:
 
 def compute_body_hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()[:16]
+
+
+# Extract human-readable Russian phrases or standard HTTP error titles embedded inside inline Webpack bundles
+INLINE_HUMAN_TEXT_RE = re.compile(
+    r"""["']((?:[А-Яа-яЁё0-9][А-Яа-яЁё0-9\s,.:;!?«»\-—()\/]{5,140})|(?:404\s+Not\s+Found|Page\s+Not\s+Found|Access\s+Denied|403\s+Forbidden|Unauthorized|Sign\s+In|Log\s+In))["']""",
+    re.IGNORECASE,
+)
+
+
+def format_readable_body(
+    raw_bytes: bytes,
+    text: str,
+    content_type: str,
+    max_preview_chars: int = 4000,
+) -> Tuple[str, str]:
+    """
+    Convert raw HTTP response into a clean, human- & LLM-readable preview AND a stable structural hash:
+    - Pretty-prints JSON so fields are easy to inspect.
+    - Strips giant inline <script>/<style>/<svg> Webpack & Dynatrace bundles from HTML pages,
+      extracting <title>, headings, forms, visible text, and embedded Russian/error messages
+      (even when <body> sits past byte 50,000 after inline scripts!).
+    - Computes a script-agnostic structural hash for HTML so dynamic Dynatrace/CSP nonces
+      do not defeat Soft-404 / SPA-shell detection.
+    """
+    if not raw_bytes or not text:
+        return "", compute_body_hash(raw_bytes or b"")
+
+    ct_lower = (content_type or "").lower()
+    stripped = text.lstrip()
+
+    # 1. JSON response -> pretty-print
+    if "json" in ct_lower or stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+            pretty = json.dumps(parsed, indent=2, ensure_ascii=False)
+            return pretty[:max_preview_chars], compute_body_hash(
+                json.dumps(parsed, sort_keys=True, ensure_ascii=False).encode("utf-8", errors="ignore")
+            )
+        except Exception:
+            return text[:max_preview_chars], compute_body_hash(raw_bytes)
+
+    # 2. HTML response (even if inline Webpack <script> dominates the first 40KB!)
+    looks_html = (
+        "html" in ct_lower
+        or stripped[:200].lower().startswith(("<!doctype", "<html", "<head", "<body", "<meta", "<script"))
+        or ("<html" in text[:2000].lower() or "<body" in text.lower())
+    )
+    if looks_html:
+        try:
+            soup = BeautifulSoup(text[:350000], "html.parser")
+            title = (soup.title.get_text(" ", strip=True) if soup.title else "").strip()
+
+            scripts = soup.find_all("script")
+            script_count = len(scripts)
+
+            # Mine human-readable Russian/error messages from inline scripts BEFORE removing them
+            # (crucial for single-file Webpack 404/error HTML pages where text is rendered by inline JS!)
+            inline_phrases: List[str] = []
+            seen_phrases: Set[str] = set()
+            for sc in scripts:
+                sc_text = sc.string or ""
+                if not sc_text or len(sc_text) < 20:
+                    continue
+                for m in INLINE_HUMAN_TEXT_RE.findall(sc_text):
+                    phrase = " ".join(m.split()).strip()
+                    # Must contain Cyrillic letters or known error keywords, not CSS/code tokens
+                    has_cyr = any("а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in phrase)
+                    is_err_kw = any(k in phrase.lower() for k in ("404", "not found", "access denied", "forbidden", "unauthorized", "sign in"))
+                    if (has_cyr or is_err_kw) and phrase not in seen_phrases:
+                        seen_phrases.add(phrase)
+                        inline_phrases.append(phrase)
+                        if len(inline_phrases) >= 12:
+                            break
+                if len(inline_phrases) >= 12:
+                    break
+
+            # Detect SPA mount containers & forms before stripping tags
+            spa_roots = []
+            for root_id in ("root", "app", "__next", "__nuxt"):
+                if soup.find(id=root_id):
+                    spa_roots.append(f"#{root_id}")
+
+            forms_info = []
+            for f in soup.find_all("form")[:4]:
+                action = f.get("action") or "(current)"
+                inputs = [inp.get("name") or inp.get("type") or "input" for inp in f.find_all("input")[:6]]
+                forms_info.append(f"form[action={action}, inputs={','.join(inputs)}]")
+
+            # Remove noisy tags
+            for noisy in soup(["script", "style", "svg", "noscript", "link"]):
+                noisy.decompose()
+
+            headings = []
+            for h in soup.find_all(["h1", "h2", "h3"])[:8]:
+                ht = h.get_text(" ", strip=True)
+                if ht and ht not in headings:
+                    headings.append(ht)
+
+            body_el = soup.body or soup
+            visible_lines = [
+                line.strip()
+                for line in body_el.get_text("\n", strip=True).splitlines()
+                if line.strip()
+            ]
+            visible_text = "\n".join(visible_lines)
+
+            lines: List[str] = []
+            kind = "SPA HTML-оболочка" if (not visible_text and (spa_roots or script_count > 0)) else "HTML-страница"
+            lines.append(f"[{kind} · {len(raw_bytes)} Б · скриптов: {script_count}]")
+            if title:
+                lines.append(f"Заголовок <title>: {title}")
+            if headings:
+                lines.append(f"Заголовки H1-H3: {' | '.join(headings)}")
+            if forms_info:
+                lines.append(f"Формы: {'; '.join(forms_info)}")
+            if spa_roots and not visible_text:
+                lines.append(
+                    f"Контейнер SPA: {', '.join(spa_roots)} (видимого текста в HTML нет — страница рендерится через JS в браузере)"
+                )
+            if visible_text:
+                lines.append("Видимый текст страницы:")
+                lines.append(visible_text[:2400])
+            if inline_phrases:
+                lines.append("Тексты внутри JS-бандла страницы:")
+                lines.append(" • " + "\n • ".join(inline_phrases))
+
+            # Clean stripped HTML snippet (without <script>/<style>)
+            clean_html = str(body_el).strip()
+            if clean_html and len(clean_html) < 1200 and not visible_text:
+                lines.append("Структура <body> (без скриптов/стилей):")
+                lines.append(clean_html)
+
+            digest = "\n".join(lines)[:max_preview_chars]
+            # Structural hash ignores dynamic Dynatrace/CSP script nonces!
+            fingerprint_src = f"HTML|{title}|{'|'.join(headings)}|{'|'.join(forms_info)}|{'|'.join(spa_roots)}|{visible_text[:2000]}|{'|'.join(inline_phrases)}"
+            struct_hash = compute_body_hash(fingerprint_src.encode("utf-8", errors="ignore"))
+            return digest, struct_hash
+        except Exception:
+            pass
+
+    # 3. Raw minified Webpack/JS bundle returned directly
+    if stripped.startswith(("(()=>{", "!function(", "(function(", "\"use strict\";(()=>{")):
+        phrases = [
+            " ".join(m.split()).strip()
+            for m in INLINE_HUMAN_TEXT_RE.findall(text[:200000])[:10]
+        ]
+        summary = f"[Минифицированный JS-бандл · {len(raw_bytes)} Б]"
+        if phrases:
+            summary += "\nНайденные текстовые строки:\n • " + "\n • ".join(dict.fromkeys(phrases))
+        else:
+            summary += "\n" + text[:600] + " …"
+        return summary[:max_preview_chars], compute_body_hash(raw_bytes)
+
+    return text[:max_preview_chars], compute_body_hash(raw_bytes)

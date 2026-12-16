@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import AppConfig, RoleConfig
-from .normalizer import compute_body_hash, summarize_json_structure
+from .normalizer import compute_body_hash, format_readable_body, summarize_json_structure
 
 DEFAULT_SESSION_KILLER_PATHS = (
     "logout",
@@ -91,7 +91,9 @@ class RoleHttpClientPool:
         """Build exact immutable request headers for a role (raw Cookie pinned verbatim)."""
         headers: Dict[str, str] = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, text/html, */*",
+            # Prefer JSON/plain responses (like browser fetch/axios) so gateways return JSON errors/data
+            # instead of 50KB Webpack HTML fallback pages!
+            "Accept": "application/json, text/plain, */*",
         }
         has_cookie_hdr = False
         for k, v in role.headers.items():
@@ -244,6 +246,10 @@ class RoleHttpClientPool:
                     )
                 }
 
+                readable_preview, structural_hash = format_readable_body(
+                    raw_bytes, text, resp_ct, max_preview_chars=max_preview_chars
+                )
+
                 return {
                     **base_req_meta,
                     "role_name": role_name,
@@ -251,8 +257,8 @@ class RoleHttpClientPool:
                     "status_code": resp.status_code,
                     "content_type": resp_ct,
                     "body_size": len(raw_bytes),
-                    "body_hash": compute_body_hash(raw_bytes),
-                    "body_preview": text[:max_preview_chars],
+                    "body_hash": structural_hash,
+                    "body_preview": readable_preview,
                     "full_text": text,
                     "json_schema_summary": json_summary,
                     "redirect_location": resp.headers.get("location"),

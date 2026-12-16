@@ -168,8 +168,11 @@ export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode
     <div className="toolbar">
       <div className="chips" role="group" aria-label="Фильтр по оценке">
         {[
-          ['all', 'Все', stats.total], ['anomalies', 'Аномалии', stats.anomalies],
-          ['review', 'На проверке', stats.review], ['ok', 'Без замечаний', stats.safe],
+          ['all', 'Все', stats.total],
+          ['json', 'Только JSON API', stats.jsonOnly || 0],
+          ['anomalies', 'Аномалии', stats.anomalies],
+          ['review', 'На проверке', stats.review],
+          ['ok', 'Без замечаний', stats.safe],
           ['untriaged', 'Не разобрано', stats.total - stats.triaged],
         ].map(([id, label, count]) => <button key={id} aria-pressed={filterMode === id} onClick={() => setFilterMode(id)}>
           {label}<span>{count}</span>

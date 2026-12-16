@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from backend.config import AppConfig, LLMConfig, RoleConfig, TargetConfig
 from backend.http_client import RoleHttpClientPool
 from backend.llm_agents import LLMAgentSuite
+from backend.normalizer import format_readable_body
 from backend.rbac_engine import evaluate_deterministic
 from backend.report_privacy import MASK
 from backend.storage import Storage
@@ -146,6 +147,25 @@ class SessionAndTranscriptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assessment["verdict"], "OK_NOT_FOUND")
         self.assertEqual(assessment["role_evaluations"]["admin"]["effective_status"], 404)
         self.assertEqual(assessment["role_evaluations"]["user"]["effective_status"], 404)
+
+    def test_webpack_inline_html_stripped_to_readable_digest_and_stable_hash(self):
+        # Simulate a 30KB inline Webpack CSS/JS bundle in <head> before <body> (exact screenshot scenario!)
+        webpack_noise_1 = '(()=>{var t={5223(t,e,r){"use strict";s.push([t.id,".cls{color:#000}"])}};var nonce="dt_111";const msg="Страница не найдена";})();' * 80
+        webpack_noise_2 = '(()=>{var t={5223(t,e,r){"use strict";s.push([t.id,".cls{color:#000}"])}};var nonce="dt_999_diff";const msg="Страница не найдена";})();' * 80
+        html1 = f"<!doctype html><html><head><title>Ошибка 404</title><script>{webpack_noise_1}</script></head><body><h1>404</h1><p>Запрашиваемый раздел отсутствует</p></body></html>"
+        html2 = f"<!doctype html><html><head><title>Ошибка 404</title><script>{webpack_noise_2}</script></head><body><h1>404</h1><p>Запрашиваемый раздел отсутствует</p></body></html>"
+
+        preview1, hash1 = format_readable_body(html1.encode("utf-8"), html1, "text/html; charset=utf-8")
+        preview2, hash2 = format_readable_body(html2.encode("utf-8"), html2, "text/html; charset=utf-8")
+
+        # Minified Webpack noise must NOT appear in preview
+        self.assertNotIn("5223(t,e,r)", preview1)
+        # Actual page title, headings, visible text & inline Russian error message MUST appear
+        self.assertIn("Ошибка 404", preview1)
+        self.assertIn("Запрашиваемый раздел отсутствует", preview1)
+        self.assertIn("Страница не найдена", preview1)
+        # Dynamic script nonces must NOT alter structural hash!
+        self.assertEqual(hash1, hash2)
 
 
 class QwenServeProtocolTests(unittest.IsolatedAsyncioTestCase):
