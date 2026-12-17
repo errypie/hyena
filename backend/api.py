@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,7 +27,7 @@ from .mitm_manager import (
     MitmStartRequest,
     MitmStopRequest,
 )
-from .rbac_engine import run_scan_pipeline
+from .rbac_engine import evaluate_deterministic, run_scan_pipeline
 from .storage import Storage
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -140,7 +140,24 @@ class StartScanRequest(BaseModel):
     # role_name -> raw HAR JSON string (uploaded from DevTools via Web UI)
     har_uploads: Optional[Dict[str, str]] = None
     use_collector: bool = False
+    reuse_domain_endpoints: bool = False
     group_name: str = ""
+
+
+class MergeScansRequest(BaseModel):
+    scan_ids: Optional[List[str]] = None
+    domain: Optional[str] = None
+    group_name: Optional[str] = None
+    target_name: Optional[str] = None
+    target_group: Optional[str] = None
+    delete_sources: bool = False
+
+
+class ExtraRoleAuthInput(BaseModel):
+    name: str
+    privilege_level: Optional[int] = None
+    cookies: str = ""
+    headers: Dict[str, str] = {}
 
 
 class UpdateScanMetaRequest(BaseModel):
@@ -169,7 +186,10 @@ class CollectorStartScanRequest(BaseModel):
     crawl_enabled: bool = False
     fuzzing_enabled: bool = True
     check_idor: bool = True
+    reuse_domain_endpoints: bool = True
+    include_unauth: bool = True
     llm_provider: str = "auto"
+    extra_roles: Optional[List[ExtraRoleAuthInput]] = None
 
 
 class InspectHarRequest(BaseModel):
@@ -284,7 +304,14 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
 
     snap = live_collector.export_for_scan() if req.use_collector else None
     task = asyncio.create_task(
-        run_scan_pipeline(scan_id, cfg, store, har_uploads=parsed_har_uploads, collector_snapshot=snap)
+        run_scan_pipeline(
+            scan_id,
+            cfg,
+            store,
+            har_uploads=parsed_har_uploads,
+            collector_snapshot=snap,
+            reuse_domain_endpoints=req.reuse_domain_endpoints,
+        )
     )
     _running_tasks[scan_id] = task
     task.add_done_callback(lambda done: task_done(scan_id, done, store))
@@ -314,6 +341,35 @@ async def collector_status() -> Dict[str, Any]:
 async def collector_clear() -> Dict[str, str]:
     live_collector.reset()
     return {"status": "cleared"}
+
+
+@app.post("/api/collector/role-auth")
+async def collector_set_role_auth(req: ExtraRoleAuthInput) -> Dict[str, Any]:
+    rname = (req.name or "").strip()
+    if not rname or rname.lower() == "unauth":
+        raise HTTPException(400, "CONFIG_INVALID")
+    probe = RoleConfig(name=rname, cookies=req.cookies or "", headers=dict(req.headers or {}))
+    clean_cookie = probe.raw_cookie_header()
+    clean_headers = {
+        str(k).strip(): str(v).strip()
+        for k, v in (req.headers or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    if not clean_cookie and not clean_headers:
+        raise HTTPException(400, "CONFIG_INVALID")
+    live_collector.ingest_events(
+        [],
+        explicit_role=rname,
+        explicit_cookie=clean_cookie or None,
+        explicit_headers=clean_headers or None,
+    )
+    return live_collector.public_status()
+
+
+@app.delete("/api/collector/role-auth/{role_name}")
+async def collector_delete_role_auth(role_name: str) -> Dict[str, Any]:
+    live_collector.remove_role_auth(role_name)
+    return live_collector.public_status()
 
 
 @app.get("/api/mitm/status")
@@ -355,19 +411,67 @@ async def collector_start_scan(req: CollectorStartScanRequest) -> Dict[str, Any]
 
     roles_auth = snap.get("roles_auth") or {}
     priv_defaults = {"admin": 100, "user": 10, "user_a": 10, "user_b": 10}
-    roles_cfg = []
+    merged_roles: Dict[str, RoleConfig] = {}
+
     for rname, rdata in roles_auth.items():
-        roles_cfg.append(
-            RoleConfig(
-                name=rname,
-                privilege_level=priv_defaults.get(rname.lower(), 10),
-                cookies=rdata.get("cookie_header") or "",
-                headers=rdata.get("headers") or {},
-            )
+        if rname.lower() == "unauth":
+            continue
+        merged_roles[rname] = RoleConfig(
+            name=rname,
+            privilege_level=priv_defaults.get(rname.lower(), 10),
+            cookies=rdata.get("cookie_header") or "",
+            headers=dict(rdata.get("headers") or {}),
         )
-    if not any(r.name == "admin" for r in roles_cfg) and not roles_cfg:
+
+    for er in req.extra_roles or []:
+        rname = (er.name or "").strip()
+        if not rname or rname.lower() == "unauth":
+            continue
+        lvl = (
+            int(er.privilege_level)
+            if er.privilege_level is not None
+            else priv_defaults.get(rname.lower(), 10)
+        )
+        probe_rc = RoleConfig(
+            name=rname,
+            privilege_level=lvl,
+            cookies=er.cookies or "",
+            headers=dict(er.headers or {}),
+        )
+        clean_c = probe_rc.raw_cookie_header()
+        clean_h = {
+            str(k).strip(): str(v).strip()
+            for k, v in (er.headers or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        if not clean_c and not clean_h:
+            continue
+        if rname in merged_roles:
+            if clean_c:
+                merged_roles[rname].cookies = clean_c
+            if clean_h:
+                merged_roles[rname].headers.update(clean_h)
+            if er.privilege_level is not None:
+                merged_roles[rname].privilege_level = lvl
+        else:
+            probe_rc.cookies = clean_c
+            probe_rc.headers = clean_h
+            merged_roles[rname] = probe_rc
+
+        live_collector.ingest_events(
+            [],
+            explicit_role=rname,
+            explicit_cookie=clean_c or None,
+            explicit_headers=clean_h or None,
+        )
+
+    roles_cfg = list(merged_roles.values())
+    if not roles_cfg:
         raise HTTPException(400, "CONFIG_INVALID")
-    roles_cfg.append(RoleConfig(name="unauth", privilege_level=0))
+    if req.include_unauth and not any(r.name.lower() == "unauth" for r in roles_cfg):
+        roles_cfg.append(RoleConfig(name="unauth", privilege_level=0))
+
+    snap = live_collector.export_for_scan()
 
     cfg = AppConfig(
         target=TargetConfig(
@@ -387,7 +491,15 @@ async def collector_start_scan(req: CollectorStartScanRequest) -> Dict[str, Any]
     store = get_store()
     store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump(), group_name=req.group_name)
 
-    task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, store, collector_snapshot=snap))
+    task = asyncio.create_task(
+        run_scan_pipeline(
+            scan_id,
+            cfg,
+            store,
+            collector_snapshot=snap,
+            reuse_domain_endpoints=req.reuse_domain_endpoints,
+        )
+    )
     _running_tasks[scan_id] = task
     task.add_done_callback(lambda done: task_done(scan_id, done, store))
     return {"scan_id": scan_id, "status": "queued"}
@@ -435,6 +547,40 @@ async def delete_scan(scan_id: str) -> Dict[str, Any]:
     if not deleted:
         raise HTTPException(404, "NOT_FOUND")
     return {"status": "deleted", "scan_id": scan_id}
+
+
+@app.post("/api/scans/merge")
+async def merge_scans_endpoint(req: MergeScansRequest) -> Dict[str, Any]:
+    if not req.scan_ids and not (req.domain and req.domain.strip()) and not (req.group_name and req.group_name.strip()):
+        raise HTTPException(400, "CONFIG_INVALID")
+
+    def _eval_merged(endpoint_dict: Dict[str, Any], ordered_roles: List[Dict[str, Any]], resps: Dict[str, Dict[str, Any]]):
+        rc_list = [RoleConfig(name=r["name"], privilege_level=int(r["privilege_level"])) for r in ordered_roles]
+        assessment, _ = evaluate_deterministic(endpoint_dict, rc_list, resps)
+        return assessment
+
+    store = get_store()
+    new_scan_id = uuid.uuid4().hex[:12]
+    try:
+        result = await asyncio.to_thread(
+            store.merge_scans,
+            new_scan_id,
+            scan_ids=req.scan_ids,
+            domain=req.domain,
+            group_name=req.group_name,
+            target_name=req.target_name,
+            target_group=req.target_group,
+            evaluator=_eval_merged,
+        )
+    except ValueError:
+        raise HTTPException(400, "CONFIG_INVALID") from None
+
+    if req.delete_sources:
+        for src_id in result.get("source_scan_ids") or []:
+            if src_id != new_scan_id:
+                await _stop_and_delete_scan(src_id, store)
+
+    return {"status": "merged", **result}
 
 
 @app.post("/api/scans/groups/rename")

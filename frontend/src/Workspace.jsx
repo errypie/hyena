@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { deleteScanById, deleteScanGroup, historyPage, isActive, renameScanGroup, updateScanMeta } from './requests';
+import { deleteScanById, deleteScanGroup, historyPage, isActive, mergeScansRequest, renameScanGroup, updateScanMeta } from './requests';
 import { Dialog, Empty, Icon, NewScanButton, Progress, ScanStatus, Search, when } from './ui';
 import mapImage from './map.svg';
 
@@ -283,6 +283,9 @@ export function History({ onSelect, onNew, onChanged, onDeletedScan }) {
   const [editingScan, setEditingScan] = useState(null);
   const [renamingGroup, setRenamingGroup] = useState(null);
   const [renameTarget, setRenameTarget] = useState('');
+  const [mergingSpec, setMergingSpec] = useState(null); // { domain?, group_name?, title, targetGroup, scansCount, uniqueCount }
+  const [deleteSourcesOnMerge, setDeleteSourcesOnMerge] = useState(false);
+  const [mergeBusy, setMergeBusy] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [groupBusy, setGroupBusy] = useState(false);
 
@@ -309,6 +312,11 @@ export function History({ onSelect, onNew, onChanged, onDeletedScan }) {
   const total = result?.total ?? matching.length;
   const groups = result?.groups || [];
   const unassignedCount = result?.unassigned_count ?? 0;
+  const domains = result?.domains || [];
+  const multiScanDomains = useMemo(
+    () => domains.filter((d) => d.scans_count >= 2),
+    [domains]
+  );
 
   const sections = useMemo(() => {
     if (!groupedView || groupFilter || groups.length === 0) {
@@ -406,11 +414,96 @@ export function History({ onSelect, onNew, onChanged, onDeletedScan }) {
     }
   }
 
+  function openMergeDomainModal(d) {
+    setDeleteSourcesOnMerge(false);
+    setMergingSpec({
+      domain: d.domain,
+      group_name: null,
+      title: `Сводная карта · ${d.domain}`,
+      targetGroup: '',
+      scansCount: d.scans_count,
+      uniqueCount: d.unique_endpoints,
+    });
+  }
+
+  function openMergeGroupModal(gName, count) {
+    setDeleteSourcesOnMerge(false);
+    setMergingSpec({
+      domain: null,
+      group_name: gName,
+      title: `Сводная карта · ${gName}`,
+      targetGroup: gName,
+      scansCount: count,
+      uniqueCount: null,
+    });
+  }
+
+  async function handleConfirmMerge() {
+    if (!mergingSpec) return;
+    setMergeBusy(true);
+    setError('');
+    try {
+      const res = await mergeScansRequest({
+        domain: mergingSpec.domain || null,
+        group_name: mergingSpec.group_name || null,
+        target_name: mergingSpec.title.trim() || undefined,
+        target_group: mergingSpec.targetGroup.trim(),
+        delete_sources: Boolean(deleteSourcesOnMerge),
+      });
+      setMergingSpec(null);
+      refreshAll();
+      if (res?.scan_id) {
+        onSelect(res.scan_id);
+      }
+    } catch (e) {
+      setError(e.message || 'Не удалось объединить сканы');
+    } finally {
+      setMergeBusy(false);
+    }
+  }
+
   return <>
     <header className="page-head">
       <div><h1>История сканов</h1><p>{query || groupFilter ? 'Найдено' : 'Всего запусков'} — {result ? total : '…'}</p></div>
       <NewScanButton onClick={onNew} />
     </header>
+
+    {multiScanDomains.length > 0 && (
+      <section className="card detail-block stack" style={{ marginBottom: 18, gap: 12 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Сборка всех сканов домена в единую карту API (без дублей)</h3>
+          <span className="meta">
+            Объединяет все маршруты, роли и лучшие ответы из разных запусков одного домена в один сводный отчёт без повторных запросов к стенду:
+          </span>
+        </div>
+        <div className="responses" style={{ marginTop: 0 }}>
+          {multiScanDomains.map((d) => (
+            <div
+              key={d.domain}
+              className="split card"
+              style={{ background: 'var(--bg)', padding: '12px 16px', flexWrap: 'wrap', gap: 10 }}
+            >
+              <div>
+                <strong className="mono">{d.domain}</strong>
+                <span className="meta">
+                  Сканов домена: <strong>{d.scans_count}</strong> · Суммарно уникальных API без дублей:{' '}
+                  <strong>{d.unique_endpoints}</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn small primary"
+                disabled={mergeBusy}
+                onClick={() => openMergeDomainModal(d)}
+              >
+                <Icon name="layers" size={16} />
+                Собрать все в одну карту ({d.unique_endpoints} API)
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
 
     <div className="toolbar">
       <Search label="Название, адрес или группа" value={query} onChange={search} />
@@ -482,6 +575,16 @@ export function History({ onSelect, onNew, onChanged, onDeletedScan }) {
                 </div>
                 {sec.isNamed && (
                   <div className="actions">
+                    {sec.items.length >= 2 && (
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        disabled={groupBusy || mergeBusy}
+                        onClick={() => openMergeGroupModal(sec.name, sec.items.length)}
+                      >
+                        <Icon name="layers" size={15} />Собрать в одну карту
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn small"
@@ -574,6 +677,57 @@ export function History({ onSelect, onNew, onChanged, onDeletedScan }) {
               onClick={handleRenameGroupSubmit}
             >
               {groupBusy ? 'Сохранение…' : 'Переименовать'}
+            </button>
+          </div>
+        </div>
+      </Dialog>
+    )}
+
+    {mergingSpec && (
+      <Dialog title="Собрать единую карту API без дублей" onClose={() => setMergingSpec(null)}>
+        <div className="dialog-content stack">
+          <p className="meta" style={{ fontSize: 13 }}>
+            Будут объединены все сканы{' '}
+            {mergingSpec.domain ? <>домена <strong className="mono">{mergingSpec.domain}</strong></> : <>группы <strong>«{mergingSpec.group_name}»</strong></>}{' '}
+            ({mergingSpec.scansCount} шт.). Дублирующиеся маршруты схлопнутся по методу и нормализованному пути, ответы всех ролей объединятся в общую матрицу доступа.
+          </p>
+
+          <label className="field">Название сводного скана
+            <input
+              value={mergingSpec.title}
+              onChange={(e) => setMergingSpec((prev) => ({ ...prev, title: e.target.value }))}
+              placeholder="Сводная карта API"
+            />
+          </label>
+
+          <label className="field">Поместить сводный скан в группу (опционально)
+            <input
+              list="hyena-merge-groups"
+              value={mergingSpec.targetGroup}
+              onChange={(e) => setMergingSpec((prev) => ({ ...prev, targetGroup: e.target.value }))}
+              placeholder="Без группы"
+            />
+            <datalist id="hyena-merge-groups">
+              {groups.map((g) => <option key={g.name} value={g.name} />)}
+            </datalist>
+          </label>
+
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={deleteSourcesOnMerge}
+              onChange={(e) => setDeleteSourcesOnMerge(e.target.checked)}
+            />
+            Удалить исходные разрозненные сканы после сборки единой карты
+          </label>
+
+          <div className="actions" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" disabled={mergeBusy} onClick={() => setMergingSpec(null)}>
+              Отмена
+            </button>
+            <button type="button" className="btn primary" disabled={mergeBusy} onClick={handleConfirmMerge}>
+              <Icon name="layers" size={16} />
+              {mergeBusy ? 'Сборка карты…' : 'Собрать единую карту'}
             </button>
           </div>
         </div>

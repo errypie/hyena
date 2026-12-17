@@ -458,6 +458,7 @@ async def run_scan_pipeline(
     storage: Storage,
     har_uploads: Optional[Dict[str, Dict[str, Any]]] = None,
     collector_snapshot: Optional[Dict[str, Any]] = None,
+    reuse_domain_endpoints: bool = False,
 ) -> None:
     """
     Full background scan workflow:
@@ -523,6 +524,41 @@ async def run_scan_pipeline(
             collector_imported += 1
         if collector_imported:
             log(f"[Collector] Импортировано {collector_imported} живых маршрутов из буфера трафика")
+
+    # ---------------- Phase 0A-History: Накопительная база маршрутов этого домена ----------------
+    history_imported = 0
+    if reuse_domain_endpoints:
+        known_eps = storage.export_known_domain_endpoints(
+            config.target.base_url,
+            exclude_scan_id=scan_id,
+        )
+        for kep in known_eps:
+            first_role = (kep.get("discovered_by_roles") or [roles_desc[0].name])[0]
+            storage.upsert_endpoint(
+                scan_id,
+                str(kep["method"]),
+                str(kep["normalized_path"]),
+                str(kep["sample_url"]),
+                str(kep.get("discovery_source") or "domain-history"),
+                str(first_role),
+                list(kep.get("tags") or []),
+                sample_body=kep.get("sample_body"),
+                sample_content_type=kep.get("sample_content_type"),
+            )
+            for extra_r in (kep.get("discovered_by_roles") or [])[1:]:
+                storage.upsert_endpoint(
+                    scan_id,
+                    str(kep["method"]),
+                    str(kep["normalized_path"]),
+                    str(kep["sample_url"]),
+                    str(kep.get("discovery_source") or "domain-history"),
+                    str(extra_r),
+                )
+            history_imported += 1
+        if history_imported:
+            log(
+                f"[Накопительная карта домена] Подтянуто {history_imported} уникальных API из прошлых сканов этого домена (без дублей)"
+            )
 
     # ---------------- Phase 0B: HAR Import ----------------
     har_imported_count = 0
@@ -611,7 +647,7 @@ async def run_scan_pipeline(
                     sample_content_type=ep.get("sample_content_type"),
                 )
             log(f"[Phase 1] После краулинга и HAR в карте API: {len(storage.get_endpoints(scan_id))} уникальных эндпоинтов")
-        elif har_imported_count == 0 and collector_imported == 0:
+        elif har_imported_count == 0 and collector_imported == 0 and history_imported == 0:
             for sp in config.target.seed_paths:
                 url = config.target.base_url + "/" + sp.lstrip("/")
                 storage.upsert_endpoint(scan_id, "GET", sp if sp.startswith("/") else "/" + sp, url, "seed", roles_desc[0].name)

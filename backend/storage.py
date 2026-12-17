@@ -5,7 +5,8 @@ import threading
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from .diagnostics import ACTIVE, MESSAGES, STATUS_CODES, read_field, report_row_state, scan_record, warning
 from .report_privacy import (
@@ -20,6 +21,16 @@ def _utc_now() -> str:
 
 def _clean_group_name(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().split())[:120]
+
+
+def _extract_domain_key(base_url: Optional[str]) -> str:
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    if parsed.netloc:
+        return parsed.netloc.lower()
+    return raw.lower().rstrip("/")
 
 
 class Storage:
@@ -338,9 +349,51 @@ class Storage:
             grp_rows = conn.execute(
                 "SELECT COALESCE(group_name, '') AS g, COUNT(*) AS cnt FROM scans GROUP BY COALESCE(group_name, '') ORDER BY casefold(COALESCE(group_name, '')) ASC"
             ).fetchall()
+            dom_rows = conn.execute(
+                """
+                SELECT s.id, s.base_url, s.created_at, e.method, e.normalized_path
+                FROM scans s
+                LEFT JOIN endpoints e ON e.scan_id = s.id
+                ORDER BY s.created_at DESC, s.id DESC
+                """
+            ).fetchall()
 
         groups = [{"name": r["g"], "count": int(r["cnt"])} for r in grp_rows if r["g"]]
         unassigned_count = sum(int(r["cnt"]) for r in grp_rows if not r["g"])
+
+        domain_map: Dict[str, Dict[str, Any]] = {}
+        for dr in dom_rows:
+            dkey = _extract_domain_key(dr["base_url"])
+            if not dkey:
+                continue
+            entry = domain_map.setdefault(
+                dkey,
+                {
+                    "domain": dkey,
+                    "base_url": dr["base_url"],
+                    "scan_ids": [],
+                    "_seen_scans": set(),
+                    "_unique_eps": set(),
+                },
+            )
+            sid = str(dr["id"])
+            if sid not in entry["_seen_scans"]:
+                entry["_seen_scans"].add(sid)
+                entry["scan_ids"].append(sid)
+            if dr["method"] and dr["normalized_path"]:
+                entry["_unique_eps"].add((str(dr["method"]).upper(), str(dr["normalized_path"])))
+
+        domains = [
+            {
+                "domain": d["domain"],
+                "base_url": d["base_url"],
+                "scans_count": len(d["scan_ids"]),
+                "unique_endpoints": len(d["_unique_eps"]),
+                "scan_ids": d["scan_ids"],
+            }
+            for d in sorted(domain_map.values(), key=lambda x: (-len(x["_unique_eps"]), x["domain"]))
+        ]
+
         return {
             "scans": [scan_record(dict(r)) for r in rows],
             "total": total,
@@ -348,6 +401,7 @@ class Storage:
             "limit": limit,
             "groups": groups,
             "unassigned_count": unassigned_count,
+            "domains": domains,
         }
 
     def update_scan_metadata(
@@ -408,6 +462,465 @@ class Storage:
             conn.execute("DELETE FROM scan_logs WHERE scan_id = ?", (scan_id,))
             conn.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
             return True
+
+    def export_known_domain_endpoints(
+        self,
+        base_url: str,
+        *,
+        exclude_scan_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Возвращает дедуплицированный каталог всех маршрутов (method, normalized_path),
+        найденных ранее в любых сканах того же домена.
+        """
+        target_domain = _extract_domain_key(base_url)
+        if not target_domain:
+            return []
+
+        with self._lock, self._connect() as conn:
+            scan_rows = conn.execute(
+                "SELECT id, base_url FROM scans ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            matching_ids = [
+                str(r["id"])
+                for r in scan_rows
+                if _extract_domain_key(r["base_url"]) == target_domain
+                and str(r["id"]) != (exclude_scan_id or "")
+            ]
+            if not matching_ids:
+                return []
+
+            placeholders = ",".join("?" for _ in matching_ids)
+            ep_rows = conn.execute(
+                f"SELECT * FROM endpoints WHERE scan_id IN ({placeholders}) ORDER BY id ASC",
+                matching_ids,
+            ).fetchall()
+
+        merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for r in ep_rows:
+            item = dict(r)
+            method = str(item["method"]).upper()
+            norm_path = str(item["normalized_path"])
+            roles = set(read_field(item, "discovered_by_roles"))
+            tags = set(read_field(item, "tags"))
+            sources = {s.strip() for s in str(item.get("discovery_source") or "history").split(",") if s.strip()}
+
+            key = (method, norm_path)
+            if key not in merged:
+                merged[key] = {
+                    "method": method,
+                    "normalized_path": norm_path,
+                    "sample_url": item["sample_url"],
+                    "sample_body": item.get("sample_body"),
+                    "sample_content_type": item.get("sample_content_type"),
+                    "discovered_by_roles": roles,
+                    "tags": tags | {"domain-history"},
+                    "sources": sources,
+                }
+            else:
+                cur = merged[key]
+                cur["discovered_by_roles"].update(roles)
+                cur["tags"].update(tags)
+                cur["sources"].update(sources)
+                if item.get("sample_url"):
+                    cur["sample_url"] = item["sample_url"]
+                if item.get("sample_body"):
+                    cur["sample_body"] = item["sample_body"]
+                    cur["sample_content_type"] = item.get("sample_content_type")
+
+        out: List[Dict[str, Any]] = []
+        for val in merged.values():
+            out.append(
+                {
+                    "method": val["method"],
+                    "normalized_path": val["normalized_path"],
+                    "sample_url": val["sample_url"],
+                    "sample_body": val["sample_body"],
+                    "sample_content_type": val["sample_content_type"],
+                    "discovery_source": ",".join(sorted(val["sources"])) or "domain-history",
+                    "discovered_by_roles": sorted(val["discovered_by_roles"]),
+                    "tags": sorted(val["tags"]),
+                }
+            )
+        return out
+
+    def merge_scans(
+        self,
+        new_scan_id: str,
+        *,
+        scan_ids: Optional[List[str]] = None,
+        domain: Optional[str] = None,
+        group_name: Optional[str] = None,
+        target_name: Optional[str] = None,
+        target_group: Optional[str] = None,
+        evaluator=None,
+    ) -> Dict[str, Any]:
+        """
+        Собирает несколько сканов одного домена/группы в единую дедуплицированную карту API приложения
+        без повторной отправки сетевых запросов.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            all_scans = conn.execute(
+                "SELECT * FROM scans ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+
+            selected_scans = []
+            wanted_ids = set(scan_ids or [])
+            wanted_domain = _extract_domain_key(domain) if domain else ""
+            wanted_group = _clean_group_name(group_name) if group_name else ""
+
+            for sr in all_scans:
+                sid = str(sr["id"])
+                if wanted_ids and sid in wanted_ids:
+                    selected_scans.append(dict(sr))
+                elif not wanted_ids and wanted_domain and _extract_domain_key(sr["base_url"]) == wanted_domain:
+                    selected_scans.append(dict(sr))
+                elif not wanted_ids and not wanted_domain and wanted_group and _clean_group_name(sr["group_name"]) == wanted_group:
+                    selected_scans.append(dict(sr))
+
+            if not selected_scans:
+                raise ValueError("Нет подходящих сканов для объединения")
+
+            latest_scan = selected_scans[-1]
+            base_url = str(latest_scan["base_url"])
+            dom_label = _extract_domain_key(base_url) or base_url
+            final_title = " ".join(str(target_name or "").strip().split())[:200] or f"Сводная карта · {dom_label}"
+            final_group = (
+                _clean_group_name(target_group)
+                if target_group is not None
+                else (_clean_group_name(group_name) if group_name else _clean_group_name(latest_scan.get("group_name")))
+            )
+
+            # Собираем объединение ролей по всем исходным сканам
+            role_privs: Dict[str, int] = {}
+            src_ids = [str(s["id"]) for s in selected_scans]
+            for s in selected_scans:
+                cfg = read_field(dict(s), "config")
+                for rc in cfg.get("roles", []):
+                    rname = rc.get("name")
+                    if isinstance(rname, str) and rname:
+                        role_privs[rname] = max(role_privs.get(rname, 0), int(rc.get("privilege_level", 0)))
+
+            placeholders = ",".join("?" for _ in src_ids)
+            ep_rows = conn.execute(
+                f"SELECT * FROM endpoints WHERE scan_id IN ({placeholders}) ORDER BY id ASC",
+                src_ids,
+            ).fetchall()
+            rr_rows = conn.execute(
+                f"SELECT * FROM role_responses WHERE scan_id IN ({placeholders}) ORDER BY id ASC",
+                src_ids,
+            ).fetchall()
+            as_rows = conn.execute(
+                f"SELECT * FROM assessments WHERE scan_id IN ({placeholders}) ORDER BY id ASC",
+                src_ids,
+            ).fetchall()
+
+            # Сопоставление старого endpoint_id -> (method, normalized_path) и порядка скана
+            scan_order = {sid: idx for idx, sid in enumerate(src_ids)}
+            ep_key_by_old_id: Dict[int, Tuple[str, str]] = {}
+            merged_eps: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+            for er in ep_rows:
+                ed = dict(er)
+                old_id = int(ed["id"])
+                key = (str(ed["method"]).upper(), str(ed["normalized_path"]))
+                ep_key_by_old_id[old_id] = key
+                roles_set = set(read_field(dict(ed), "discovered_by_roles"))
+                tags_set = set(read_field(dict(ed), "tags"))
+                srcs_set = {x.strip() for x in str(ed.get("discovery_source") or "merged").split(",") if x.strip()}
+                s_idx = scan_order.get(str(ed["scan_id"]), 0)
+
+                if key not in merged_eps:
+                    merged_eps[key] = {
+                        "method": key[0],
+                        "normalized_path": key[1],
+                        "sample_url": ed["sample_url"],
+                        "sample_body": ed.get("sample_body"),
+                        "sample_content_type": ed.get("sample_content_type"),
+                        "roles": roles_set,
+                        "tags": tags_set | {"merged"},
+                        "sources": srcs_set,
+                        "_last_idx": s_idx,
+                    }
+                else:
+                    cur = merged_eps[key]
+                    cur["roles"].update(roles_set)
+                    cur["tags"].update(tags_set)
+                    cur["sources"].update(srcs_set)
+                    if s_idx >= cur["_last_idx"] and ed.get("sample_url"):
+                        cur["sample_url"] = ed["sample_url"]
+                        cur["_last_idx"] = s_idx
+                    if ed.get("sample_body"):
+                        cur["sample_body"] = ed["sample_body"]
+                        cur["sample_content_type"] = ed.get("sample_content_type")
+
+            # Лучший ответ для каждой пары (endpoint_key, role_name)
+            def _resp_tier(rd: Dict[str, Any]) -> int:
+                if rd.get("error") or not rd.get("status_code"):
+                    return 0
+                if int(rd["status_code"]) == 401 and int(rd.get("privilege_level") or 0) > 0:
+                    return 1
+                return 2
+
+            best_resps: Dict[Tuple[Tuple[str, str], str], Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+            roles_seen_per_scan_ep: Dict[int, Set[str]] = {}
+            for rr in rr_rows:
+                rd = dict(rr)
+                old_ep_id = int(rd["endpoint_id"])
+                ep_key = ep_key_by_old_id.get(old_ep_id)
+                if not ep_key:
+                    continue
+                rname = str(rd["role_name"])
+                priv = int(rd.get("privilege_level") or 0)
+                role_privs[rname] = max(role_privs.get(rname, 0), priv)
+                roles_seen_per_scan_ep.setdefault(old_ep_id, set()).add(rname)
+
+                rank = (_resp_tier(rd), scan_order.get(str(rd["scan_id"]), 0))
+                prev = best_resps.get((ep_key, rname))
+                if prev is None or rank >= prev[0]:
+                    best_resps[(ep_key, rname)] = (rank, rd)
+
+            # Лучшая исходная оценка для каждого endpoint_key
+            verdict_priority = {
+                "VULNERABLE_BFLA": 5,
+                "VULNERABLE_UNAUTH": 5,
+                "POTENTIAL_IDOR": 5,
+                "SUSPICIOUS_REVIEW": 4,
+                "OK_PROTECTED": 3,
+                "OK_PUBLIC": 3,
+                "OK_NOT_FOUND": 2,
+                "SESSION_EXPIRED": 1,
+            }
+            best_assess: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int], Dict[str, Any], int]] = {}
+            for ar in as_rows:
+                ad = dict(ar)
+                old_ep_id = int(ad["endpoint_id"])
+                ep_key = ep_key_by_old_id.get(old_ep_id)
+                if not ep_key:
+                    continue
+                role_cov = len(roles_seen_per_scan_ep.get(old_ep_id, set()))
+                is_llm = 1 if str(ad.get("analyzed_by") or "").startswith("llm") else 0
+                v_prio = verdict_priority.get(str(ad.get("verdict") or ""), 2)
+                s_idx = scan_order.get(str(ad["scan_id"]), 0)
+                rank = (role_cov, v_prio, is_llm, s_idx)
+                prev = best_assess.get(ep_key)
+                if prev is None or rank >= prev[0]:
+                    best_assess[ep_key] = (rank, ad, role_cov)
+
+            ordered_roles = [
+                {"name": name, "privilege_level": lvl}
+                for name, lvl in sorted(role_privs.items(), key=lambda x: x[1], reverse=True)
+            ]
+            if not ordered_roles:
+                ordered_roles = [{"name": "admin", "privilege_level": 100}]
+
+            now = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO scans (id, owner_pid, target_name, group_name, base_url, status, phase, progress, config_json, stats_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'running', 'merging', 50, ?, '{}', ?, ?)
+                """,
+                (
+                    new_scan_id,
+                    os.getpid(),
+                    final_title,
+                    final_group,
+                    base_url,
+                    json.dumps({"roles": ordered_roles}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+            # Вставляем дедуплицированные эндпоинты, ответы ролей и оценки
+            anomalies = 0
+            review = 0
+            ok_cnt = 0
+
+            for ep_key in sorted(merged_eps.keys(), key=lambda k: (k[1], k[0])):
+                ep_info = merged_eps[ep_key]
+                cur = conn.execute(
+                    """
+                    INSERT INTO endpoints (scan_id, method, normalized_path, sample_url, sample_body, sample_content_type, discovery_source, discovered_by_roles_json, tags_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_scan_id,
+                        ep_info["method"],
+                        ep_info["normalized_path"],
+                        ep_info["sample_url"],
+                        ep_info["sample_body"],
+                        ep_info["sample_content_type"],
+                        ",".join(sorted(ep_info["sources"])) or "merged",
+                        json.dumps(sorted(ep_info["roles"]), ensure_ascii=False),
+                        json.dumps(sorted(ep_info["tags"]), ensure_ascii=False),
+                        now,
+                    ),
+                )
+                new_ep_id = int(cur.lastrowid)
+
+                merged_role_resps_for_ep: Dict[str, Dict[str, Any]] = {}
+                for r_obj in ordered_roles:
+                    rname = r_obj["name"]
+                    chosen = best_resps.get((ep_key, rname))
+                    if not chosen:
+                        continue
+                    rd = chosen[1]
+                    merged_role_resps_for_ep[rname] = rd
+                    conn.execute(
+                        """
+                        INSERT INTO role_responses (
+                            scan_id, endpoint_id, role_name, privilege_level, status_code,
+                            effective_status, effective_meaning, content_type, body_size, body_hash,
+                            body_preview, json_schema_summary, redirect_location, headers_json,
+                            request_method, request_url, request_headers_json, request_body,
+                            elapsed_ms, error, curl_command
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_scan_id,
+                            new_ep_id,
+                            rname,
+                            int(rd.get("privilege_level") or r_obj["privilege_level"]),
+                            rd.get("status_code"),
+                            rd.get("effective_status"),
+                            rd.get("effective_meaning"),
+                            rd.get("content_type"),
+                            rd.get("body_size", 0),
+                            rd.get("body_hash"),
+                            rd.get("body_preview"),
+                            rd.get("json_schema_summary"),
+                            rd.get("redirect_location"),
+                            rd.get("headers_json") or "{}",
+                            rd.get("request_method"),
+                            rd.get("request_url"),
+                            rd.get("request_headers_json") or "{}",
+                            rd.get("request_body"),
+                            rd.get("elapsed_ms", 0),
+                            rd.get("error"),
+                            rd.get("curl_command"),
+                        ),
+                    )
+
+                existing_as = best_assess.get(ep_key)
+                recomputed_as: Optional[Dict[str, Any]] = None
+                # Если после слияния одиночных сканов у маршрута появилось больше ролей, чем было в любом отдельном скане — пересчитаем матрицу доступа!
+                if evaluator is not None and merged_role_resps_for_ep and (
+                    existing_as is None or len(merged_role_resps_for_ep) > existing_as[2]
+                ):
+                    recomputed_as = evaluator(
+                        {
+                            "method": ep_info["method"],
+                            "normalized_path": ep_info["normalized_path"],
+                            "discovered_by_roles": sorted(ep_info["roles"]),
+                        },
+                        ordered_roles,
+                        merged_role_resps_for_ep,
+                    )
+
+                if recomputed_as is not None:
+                    v_str = recomputed_as["verdict"]
+                    conn.execute(
+                        """
+                        INSERT INTO assessments (
+                            scan_id, endpoint_id, verdict, severity, confidence, expected_min_role,
+                            affected_roles_json, deterministic_flags_json, role_evaluations_json, user_hint,
+                            llm_explanation, llm_evidence, validator_status, validator_notes, analyzed_by, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_scan_id,
+                            new_ep_id,
+                            v_str,
+                            recomputed_as["severity"],
+                            float(recomputed_as.get("confidence", 0.0)),
+                            recomputed_as.get("expected_min_role"),
+                            json.dumps(recomputed_as.get("affected_roles", []), ensure_ascii=False),
+                            json.dumps(recomputed_as.get("deterministic_flags", []), ensure_ascii=False),
+                            json.dumps(recomputed_as.get("role_evaluations") or {}, ensure_ascii=False),
+                            report_text(recomputed_as.get("user_hint") or ""),
+                            report_text(recomputed_as.get("llm_explanation") or ""),
+                            report_text(recomputed_as.get("llm_evidence") or ""),
+                            recomputed_as.get("validator_status"),
+                            report_text(recomputed_as.get("validator_notes")),
+                            recomputed_as.get("analyzed_by", "heuristic"),
+                            now,
+                        ),
+                    )
+                elif existing_as is not None:
+                    ad = existing_as[1]
+                    v_str = str(ad["verdict"])
+                    conn.execute(
+                        """
+                        INSERT INTO assessments (
+                            scan_id, endpoint_id, verdict, severity, confidence, expected_min_role,
+                            affected_roles_json, deterministic_flags_json, role_evaluations_json, user_hint,
+                            llm_explanation, llm_evidence, validator_status, validator_notes, analyzed_by, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_scan_id,
+                            new_ep_id,
+                            v_str,
+                            ad["severity"],
+                            float(ad.get("confidence", 0.0)),
+                            ad.get("expected_min_role"),
+                            ad.get("affected_roles_json") or "[]",
+                            ad.get("deterministic_flags_json") or "[]",
+                            ad.get("role_evaluations_json") or "{}",
+                            ad.get("user_hint") or "",
+                            ad.get("llm_explanation") or "",
+                            ad.get("llm_evidence") or "",
+                            ad.get("validator_status"),
+                            ad.get("validator_notes"),
+                            ad.get("analyzed_by") or "heuristic",
+                            now,
+                        ),
+                    )
+                else:
+                    v_str = ""
+
+                if v_str in ("VULNERABLE_BFLA", "VULNERABLE_UNAUTH", "POTENTIAL_IDOR"):
+                    anomalies += 1
+                elif v_str in ("SUSPICIOUS_REVIEW", "SESSION_EXPIRED"):
+                    review += 1
+                elif v_str:
+                    ok_cnt += 1
+
+            log_msg = (
+                f"Собрана сводная карта API из {len(src_ids)} сканов домена {dom_label}: "
+                f"{len(merged_eps)} уникальных маршрутов (дубликаты исключены)."
+            )
+            conn.execute(
+                "INSERT INTO scan_logs (scan_id, level, message, created_at) VALUES (?, 'INFO', ?, ?)",
+                (new_scan_id, report_log(log_msg, "INFO"), now),
+            )
+
+            stats = {
+                "total_endpoints": len(merged_eps),
+                "anomalies_found": anomalies,
+                "needs_review": review,
+                "ok_endpoints": ok_cnt,
+                "merged_scans_count": len(src_ids),
+            }
+            conn.execute(
+                "UPDATE scans SET status='completed', phase='merged', progress=100, stats_json=?, updated_at=? WHERE id=?",
+                (json.dumps(stats, ensure_ascii=False), _utc_now(), new_scan_id),
+            )
+            snapshot = self._matrix(conn, new_scan_id, summary_only=True)
+            if snapshot["scan"] and snapshot["scan"]["status"] == "partial":
+                conn.execute(
+                    "UPDATE scans SET status='partial', error=? WHERE id=?",
+                    (MESSAGES["RESULT_INCOMPLETE"], new_scan_id),
+                )
+
+            return {
+                "scan_id": new_scan_id,
+                "merged_scans_count": len(src_ids),
+                "source_scan_ids": src_ids,
+                "unique_endpoints": len(merged_eps),
+            }
 
     def list_scans(self) -> List[Dict[str, Any]]:
         return self.history()["scans"]

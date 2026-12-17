@@ -622,3 +622,213 @@ class ScanGroupsAndDeletionTests(unittest.TestCase):
         self.assertEqual(del_grp.status_code, 200)
         self.assertEqual(del_grp.json()["deleted_count"], 2)
         self.assertEqual(self.client.get("/api/scans").json()["total"], 0)
+
+    def test_merge_domain_scans_deduplicates_and_recomputes_multi_role_bfla(self):
+        # Скан 1: только под admin
+        self.store.create_scan(
+            "d1",
+            "Kalita часть 1",
+            "https://kalita-ift.delta.sbrf.ru",
+            {"roles": [{"name": "admin", "privilege_level": 100}]},
+        )
+        ep1_adm = self.store.upsert_endpoint("d1", "GET", "/api/v1/admin/users", "/api/v1/admin/users", "live-proxy", "admin")
+        self.store.save_role_response(
+            "d1",
+            ep1_adm,
+            {
+                "role_name": "admin",
+                "privilege_level": 100,
+                "status_code": 200,
+                "body_preview": '[{"id":1,"login":"boss","role":"admin"}]',
+                "body_size": 42,
+                "body_hash": "h_users",
+            },
+        )
+        ep1_cat = self.store.upsert_endpoint("d1", "GET", "/api/v1/catalog", "/api/v1/catalog", "live-proxy", "admin")
+        self.store.save_role_response(
+            "d1", ep1_cat, {"role_name": "admin", "privilege_level": 100, "status_code": 200, "body_preview": "[]", "body_size": 2}
+        )
+
+        # Скан 2: только под user (дублирует /api/v1/admin/users + добавляет /api/v1/profile)
+        self.store.create_scan(
+            "d2",
+            "Kalita часть 2",
+            "https://kalita-ift.delta.sbrf.ru",
+            {"roles": [{"name": "user", "privilege_level": 10}]},
+        )
+        ep2_adm = self.store.upsert_endpoint("d2", "GET", "/api/v1/admin/users", "/api/v1/admin/users", "fuzzer", "user")
+        self.store.save_role_response(
+            "d2",
+            ep2_adm,
+            {
+                "role_name": "user",
+                "privilege_level": 10,
+                "status_code": 200,
+                "body_preview": '[{"id":1,"login":"boss","role":"admin"}]',
+                "body_size": 42,
+                "body_hash": "h_users",
+            },
+        )
+        ep2_prof = self.store.upsert_endpoint("d2", "GET", "/api/v1/profile", "/api/v1/profile", "live-proxy", "user")
+        self.store.save_role_response(
+            "d2", ep2_prof, {"role_name": "user", "privilege_level": 10, "status_code": 200, "body_preview": '{"me":"alice"}', "body_size": 14}
+        )
+
+        # Скан 3: с протухшей кукой user (401) на /api/v1/profile + новый маршрут /api/v1/reports
+        self.store.create_scan(
+            "d3",
+            "Kalita часть 3",
+            "https://kalita-ift.delta.sbrf.ru",
+            {"roles": [{"name": "admin", "privilege_level": 100}, {"name": "user", "privilege_level": 10}]},
+        )
+        ep3_prof = self.store.upsert_endpoint("d3", "GET", "/api/v1/profile", "/api/v1/profile", "live-proxy", "admin")
+        self.store.save_role_response(
+            "d3", ep3_prof, {"role_name": "user", "privilege_level": 10, "status_code": 401, "body_preview": "Unauthorized", "body_size": 12}
+        )
+        ep3_rep = self.store.upsert_endpoint("d3", "GET", "/api/v1/reports", "/api/v1/reports", "fuzzer", "admin")
+        self.store.save_role_response(
+            "d3", ep3_rep, {"role_name": "admin", "privilege_level": 100, "status_code": 200, "body_preview": '{"ok":true}', "body_size": 11}
+        )
+
+        # Проверяем сводку по доменам в GET /api/scans
+        hist = self.client.get("/api/scans").json()
+        self.assertEqual(len(hist["domains"]), 1)
+        self.assertEqual(hist["domains"][0]["domain"], "kalita-ift.delta.sbrf.ru")
+        self.assertEqual(hist["domains"][0]["scans_count"], 3)
+        self.assertEqual(hist["domains"][0]["unique_endpoints"], 4)
+
+        # Объединяем все сканы домена в одну карту с удалением старых
+        m_res = self.client.post(
+            "/api/scans/merge",
+            json={
+                "domain": "kalita-ift.delta.sbrf.ru",
+                "target_name": "Kalita Полная Карта",
+                "target_group": "Сводные",
+                "delete_sources": True,
+            },
+        )
+        self.assertEqual(m_res.status_code, 200, m_res.text)
+        merged_body = m_res.json()
+        self.assertEqual(merged_body["unique_endpoints"], 4)
+        merged_id = merged_body["scan_id"]
+
+        # Остался ровно 1 сводный скан без дублей
+        after_hist = self.client.get("/api/scans").json()
+        self.assertEqual(after_hist["total"], 1)
+        self.assertEqual(after_hist["scans"][0]["id"], merged_id)
+
+        matrix = self.client.get(f"/api/scans/{merged_id}/matrix").json()
+        by_path = {r["normalized_path"]: r for r in matrix["rows"]}
+        self.assertEqual(set(by_path.keys()), {"/api/v1/admin/users", "/api/v1/catalog", "/api/v1/profile", "/api/v1/reports"})
+
+        # Валидный 200 от user из d2 НЕ перезатёрся протухшим 401 из d3!
+        self.assertEqual(by_path["/api/v1/profile"]["responses"]["user"]["status_code"], 200)
+        # А слияние admin(200) из d1 + user(200) из d2 на /api/v1/admin/users выявило BFLA!
+        self.assertEqual(by_path["/api/v1/admin/users"]["assessment"]["verdict"], "VULNERABLE_BFLA")
+
+    def test_collector_role_auth_and_extra_roles_with_domain_history_reuse(self):
+        import asyncio
+        import threading
+        import uvicorn
+        from fastapi import Cookie, FastAPI
+        from fastapi.responses import JSONResponse
+
+        app_target = FastAPI()
+        port = _free_ports(1)[0]
+
+        @app_target.get("/api/v1/live-mitm")
+        async def live_ep(sid: str = Cookie(default="")):
+            if sid == "tok_admin":
+                return {"data": "admin_secret"}
+            if sid == "tok_user":
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+        @app_target.get("/api/v1/old-discovered-admin")
+        async def historical_ep(sid: str = Cookie(default="")):
+            # Уязвимый старый эндпоинт из прошлого скана домена: пускает и admin, и user!
+            if sid in ("tok_admin", "tok_user"):
+                return {"secret_config": "internal_keys_list", "items": [1, 2, 3]}
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+        srv = uvicorn.Server(uvicorn.Config(app_target, host="127.0.0.1", port=port, log_level="error"))
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        time.sleep(0.35)
+
+        fresh_coll = LiveTrafficCollector()
+        try:
+            # 1. В истории уже был старый скан этого же домена с маршрутом /api/v1/old-discovered-admin
+            base_url = f"http://127.0.0.1:{port}"
+            self.store.create_scan("prev_scan", "Прошлый скан", base_url, {"roles": [{"name": "admin", "privilege_level": 100}]})
+            self.store.upsert_endpoint(
+                "prev_scan",
+                "GET",
+                "/api/v1/old-discovered-admin",
+                f"{base_url}/api/v1/old-discovered-admin",
+                "fuzzer",
+                "admin",
+            )
+
+            # 2. В текущем MITM-буфере захвачен только admin и только /api/v1/live-mitm
+            fresh_coll.ingest_events(
+                [
+                    {
+                        "role": "admin",
+                        "method": "GET",
+                        "url": f"{base_url}/api/v1/live-mitm",
+                        "request_headers": {"Cookie": "sid=tok_admin"},
+                        "status_code": 200,
+                        "response_content_type": "application/json",
+                    }
+                ]
+            )
+
+            with patch.object(api, "live_collector", fresh_coll):
+                # Проверяем ручное сохранение роли через /api/collector/role-auth и маскирование секрета
+                r_auth = self.client.post(
+                    "/api/collector/role-auth",
+                    json={"name": "user_b", "cookies": "Cookie: sid=FAKE_SECRET_USER_B"},
+                )
+                self.assertEqual(r_auth.status_code, 200)
+                self.assertNotIn("FAKE_SECRET_USER_B", r_auth.text)
+                self.assertIn("user_b", r_auth.json()["roles"])
+
+                self.client.delete("/api/collector/role-auth/user_b")
+                self.assertNotIn("user_b", self.client.get("/api/collector/status").json()["roles"])
+
+                # 3. Запускаем скан из MITM-буфера, передав куку второй роли 'user' прямо в extra_roles + reuse_domain_endpoints=True
+                start_res = self.client.post(
+                    "/api/collector/start-scan",
+                    json={
+                        "target_name": "MITM + Вторая учётка + История домена",
+                        "base_url": base_url,
+                        "crawl_enabled": False,
+                        "fuzzing_enabled": False,
+                        "check_idor": False,
+                        "reuse_domain_endpoints": True,
+                        "extra_roles": [
+                            {"name": "user", "privilege_level": 10, "cookies": "Cookie: sid=tok_user"}
+                        ],
+                    },
+                )
+                self.assertEqual(start_res.status_code, 200, start_res.text)
+                new_sid = start_res.json()["scan_id"]
+
+                # Дожидаемся завершения фонового пайплайна
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    m = self.client.get(f"/api/scans/{new_sid}/matrix").json()
+                    if m["scan"]["status"] not in ("queued", "running"):
+                        break
+                    time.sleep(0.15)
+
+                final_m = self.client.get(f"/api/scans/{new_sid}/matrix").json()
+                rows_by_path = {r["normalized_path"]: r for r in final_m["rows"]}
+                # Проверены ОБА маршрута (новый из MITM + старый из истории домена) под всеми ролями (admin, user, unauth)!
+                self.assertIn("/api/v1/live-mitm", rows_by_path)
+                self.assertIn("/api/v1/old-discovered-admin", rows_by_path)
+                self.assertEqual(rows_by_path["/api/v1/live-mitm"]["responses"]["user"]["status_code"], 403)
+                self.assertEqual(rows_by_path["/api/v1/old-discovered-admin"]["responses"]["user"]["status_code"], 200)
+        finally:
+            srv.should_exit = True

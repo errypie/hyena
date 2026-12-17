@@ -87,6 +87,7 @@ export default function App() {
     user_bCookie: '',
     user_bHeaders: '',
     includeUnauth: true,
+    reuseDomainEndpoints: true,
     checkIdor: true,
     useCollector: false,
     usePlaywrightSpa: false,
@@ -395,10 +396,21 @@ export default function App() {
     setLaunching(true);
     try {
       const grp = (formState.groupName || '').trim();
+      const reuseDom = Boolean(formState.reuseDomainEndpoints);
       const body =
         modalTab === 'form'
-          ? { config: buildConfigFromForm(), use_collector: Boolean(formState.useCollector), group_name: grp }
-          : { config_yaml: configYaml, use_collector: Boolean(formState.useCollector), group_name: grp };
+          ? {
+              config: buildConfigFromForm(),
+              use_collector: Boolean(formState.useCollector),
+              reuse_domain_endpoints: reuseDom,
+              group_name: grp,
+            }
+          : {
+              config_yaml: configYaml,
+              use_collector: Boolean(formState.useCollector),
+              reuse_domain_endpoints: reuseDom,
+              group_name: grp,
+            };
 
       const res = await fetch('/api/scans', {
         method: 'POST',

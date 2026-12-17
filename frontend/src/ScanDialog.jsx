@@ -2,6 +2,7 @@ import React from 'react';
 import { Dialog, Icon } from './ui';
 
 const options = [
+  ['reuseDomainEndpoints', 'Объединить с ранее найденными API этого домена (без дублей)'],
   ['checkIdor', 'Горизонтальный IDOR / BOLA (чужие ID объектов)'],
   ['useCollector', 'Подтянуть трафик и куки из буфера MITM-коллектора'],
   ['usePlaywrightSpa', 'Playwright для SPA (кликает меню, вкладки, строки)'],

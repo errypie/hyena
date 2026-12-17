@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Dialog, Empty, Icon, when } from './ui';
-import { readJson } from './requests';
+import { deleteCollectorRoleAuth, readJson, setCollectorRoleAuth } from './requests';
 
 function formatUptime(seconds) {
   const s = Number(seconds) || 0;
@@ -65,6 +65,17 @@ export function Collector({ onStarted, knownGroups = [] }) {
   const [copiedWebUrl, setCopiedWebUrl] = useState(false);
   const [fuzzingEnabled, setFuzzingEnabled] = useState(true);
   const [checkIdor, setCheckIdor] = useState(true);
+  const [reuseDomainEndpoints, setReuseDomainEndpoints] = useState(true);
+  const [crawlEnabled, setCrawlEnabled] = useState(false);
+  const [includeUnauth, setIncludeUnauth] = useState(true);
+
+  // Дополнительные куки и заголовки других учёток прямо для запуска из MITM-буфера
+  const [roleDrafts, setRoleDrafts] = useState({
+    admin: { cookies: '', headers: '' },
+    user: { cookies: '', headers: '' },
+    user_b: { cookies: '', headers: '' },
+  });
+  const [savingRole, setSavingRole] = useState('');
   const [stopBrowserToo, setStopBrowserToo] = useState(false);
   const [restoreLastSession, setRestoreLastSession] = useState(true);
 
@@ -315,6 +326,86 @@ export function Collector({ onStarted, knownGroups = [] }) {
     }
   }
 
+  function parseExtraHeaders(rawText) {
+    const out = {};
+    for (const line of (rawText || '').split('\n')) {
+      const idx = line.indexOf(':');
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k && v) out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  function updateRoleDraft(rName, field, val) {
+    setRoleDrafts((prev) => ({
+      ...prev,
+      [rName]: { ...(prev[rName] || { cookies: '', headers: '' }), [field]: val },
+    }));
+  }
+
+  async function handleSaveRoleToBuffer(rName, privLevel) {
+    resetFeedback();
+    const draft = roleDrafts[rName] || {};
+    const cookies = (draft.cookies || '').trim();
+    const headers = parseExtraHeaders(draft.headers);
+    if (!cookies && Object.keys(headers).length === 0) {
+      recordError(new Error(`Вставьте Cookie или заголовки для роли «${rName}»`), 'Пустые данные роли');
+      return;
+    }
+    setSavingRole(rName);
+    try {
+      await setCollectorRoleAuth({
+        name: rName,
+        privilege_level: privLevel,
+        cookies,
+        headers,
+      });
+      updateRoleDraft(rName, 'cookies', '');
+      updateRoleDraft(rName, 'headers', '');
+      await loadStatus();
+      setMessage(`Куки/заголовки для роли «${rName}» добавлены в живой буфер.`);
+    } catch (e) {
+      recordError(e, `Не удалось сохранить роль ${rName}`);
+    } finally {
+      setSavingRole('');
+    }
+  }
+
+  async function handleRemoveRoleFromBuffer(rName) {
+    resetFeedback();
+    setSavingRole(rName);
+    try {
+      await deleteCollectorRoleAuth(rName);
+      await loadStatus();
+      setMessage(`Сессия роли «${rName}» удалена из буфера.`);
+    } catch (e) {
+      recordError(e, `Не удалось удалить роль ${rName}`);
+    } finally {
+      setSavingRole('');
+    }
+  }
+
+  function buildExtraRolesForStart() {
+    const levels = { admin: 100, user: 10, user_b: 10 };
+    const list = [];
+    for (const [rName, draft] of Object.entries(roleDrafts)) {
+      const cookies = (draft?.cookies || '').trim();
+      const headers = parseExtraHeaders(draft?.headers || '');
+      if (cookies || Object.keys(headers).length > 0) {
+        list.push({
+          name: rName,
+          privilege_level: levels[rName] ?? 10,
+          cookies,
+          headers,
+        });
+      }
+    }
+    return list;
+  }
+
   async function handleClearBuffer() {
     resetFeedback();
     await fetch('/api/collector/clear', { method: 'POST' });
@@ -342,6 +433,7 @@ export function Collector({ onStarted, knownGroups = [] }) {
         fallbackUrl = `https://${firstHost}`;
       }
       const baseUrl = buf?.inferred_base_url || fallbackUrl;
+      const extraRoles = buildExtraRolesForStart();
 
       const res = await fetch('/api/collector/start-scan', {
         method: 'POST',
@@ -350,9 +442,12 @@ export function Collector({ onStarted, knownGroups = [] }) {
           target_name: targetName.trim() || firstHost || 'MITM Scan',
           group_name: groupName.trim(),
           base_url: baseUrl,
-          crawl_enabled: false,
+          crawl_enabled: crawlEnabled,
           fuzzing_enabled: fuzzingEnabled,
           check_idor: checkIdor,
+          reuse_domain_endpoints: reuseDomainEndpoints,
+          include_unauth: includeUnauth,
+          extra_roles: extraRoles,
           llm_provider: 'auto',
         }),
       });
@@ -387,10 +482,14 @@ export function Collector({ onStarted, knownGroups = [] }) {
         <h1>Сбор трафика</h1>
         <p>Управление локальным forward-MITM (mitmweb и браузер) для сбора карты API и сессий SSO</p>
       </div>
-      {buffer?.unique_endpoints > 0 && (
+      {(buffer?.unique_endpoints > 0 || reuseDomainEndpoints) && (
         <button className="btn primary" disabled={startingScan} onClick={handleStartFromBuffer}>
           <Icon name="spark" />
-          {startingScan ? 'Запуск…' : `Запустить RBAC + IDOR (${buffer.unique_endpoints} API)`}
+          {startingScan
+            ? 'Запуск…'
+            : buffer?.unique_endpoints > 0
+            ? `Запустить RBAC + IDOR (${buffer.unique_endpoints} API)`
+            : 'Запустить по накопленным API домена'}
         </button>
       )}
     </header>
@@ -707,16 +806,8 @@ export function Collector({ onStarted, knownGroups = [] }) {
 
       <section className="card detail-block stack">
         <div className="split" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <h3 style={{ margin: 0 }}>Буфер собранного трафика</h3>
+          <h3 style={{ margin: 0 }}>Буфер собранного трафика и роли для сравнения</h3>
           <div className="actions">
-            <label className="check">
-              <input type="checkbox" checked={checkIdor} onChange={(e) => setCheckIdor(e.target.checked)} />
-              Проверять горизонтальный IDOR
-            </label>
-            <label className="check">
-              <input type="checkbox" checked={fuzzingEnabled} onChange={(e) => setFuzzingEnabled(e.target.checked)} />
-              Дофаззить скрытые пути
-            </label>
             {buffer?.total_events > 0 && (
               <button className="btn small danger" onClick={handleClearBuffer}>Очистить буфер</button>
             )}
@@ -746,7 +837,7 @@ export function Collector({ onStarted, knownGroups = [] }) {
           </label>
           <label className="field">Определённый базовый адрес стенда
             <input
-              value={buffer?.inferred_base_url || 'Определяется автоматически по трафику'}
+              value={buffer?.inferred_base_url || 'Определяется автоматически по трафику / open_url'}
               readOnly
               disabled
               className="mono"
@@ -754,33 +845,192 @@ export function Collector({ onStarted, knownGroups = [] }) {
           </label>
         </div>
 
+        <div className="form-grid">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={reuseDomainEndpoints}
+              onChange={(e) => setReuseDomainEndpoints(e.target.checked)}
+            />
+            Объединить с ранее найденными API этого домена из прошлых сканов (без дублей)
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={checkIdor} onChange={(e) => setCheckIdor(e.target.checked)} />
+            Проверять горизонтальный IDOR (чужие ID объектов)
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={fuzzingEnabled} onChange={(e) => setFuzzingEnabled(e.target.checked)} />
+            Дофаззить скрытые пути и директории
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={crawlEnabled} onChange={(e) => setCrawlEnabled(e.target.checked)} />
+            Дополнительно обойти HTML/JS краулером
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={includeUnauth} onChange={(e) => setIncludeUnauth(e.target.checked)} />
+            Проверить доступ без авторизации (гость unauth)
+          </label>
+        </div>
+
+        <div className="stack" style={{ gap: 12, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+          <div>
+            <strong style={{ fontSize: 14 }}>Учётные записи (Cookie и заголовки ролей для RBAC / IDOR)</strong>
+            <span className="meta">
+              Одна роль захватывается автоматически из MITM-браузера, а для второй/третьей учётки можно просто вставить{' '}
+              <code>Cookie</code> из DevTools прямо здесь (не перезапуская MITM под другим пользователем):
+            </span>
+          </div>
+
+          <div className="responses">
+            {[
+              ['admin', 'Администратор', 100, 'Вставьте Cookie админа (если MITM запущен под обычным юзером)'],
+              ['user', 'Пользователь А (обычная роль)', 10, 'Вставьте Cookie обычного пользователя из DevTools (можно с префиксом Cookie: ...)'],
+              ['user_b', 'Пользователь Б (для горизонтального IDOR · опционально)', 10, 'Вставьте Cookie второго пользователя для проверки доступа к чужим объектам'],
+            ].map(([rKey, rTitle, rLvl, placeholder]) => {
+              const captured = buffer?.roles?.[rKey];
+              const draft = roleDrafts[rKey] || { cookies: '', headers: '' };
+              return (
+                <article key={rKey} className="card role-card" style={{ background: 'var(--bg)' }}>
+                  <div className="split" style={{ marginBottom: 8 }}>
+                    <div>
+                      <strong>{rTitle}</strong>{' '}
+                      <span className="mono muted" style={{ fontSize: 12 }}>({rKey} · {rLvl})</span>
+                    </div>
+                    <div className="actions">
+                      {captured ? (
+                        <>
+                          <span className="pill pill-ok">
+                            В буфере · {captured.events_count} запр. · кук: {captured.cookies_count}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn small danger"
+                            disabled={savingRole === rKey}
+                            onClick={() => handleRemoveRoleFromBuffer(rKey)}
+                          >
+                            Очистить роль
+                          </button>
+                        </>
+                      ) : (
+                        <span className="pill pill-muted">Не задана</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {captured?.masked_cookies && (
+                    <p className="mono meta" style={{ marginBottom: 8 }}>{captured.masked_cookies}</p>
+                  )}
+                  {captured?.header_names?.length > 0 && (
+                    <p className="meta" style={{ marginBottom: 8 }}>Заголовки в буфере: {captured.header_names.join(', ')}</p>
+                  )}
+
+                  {captured ? (
+                    <details>
+                      <summary className="meta">Заменить / обновить Cookie или заголовки роли «{rKey}» вручную</summary>
+                      <div className="form-grid" style={{ marginTop: 8 }}>
+                        <label className="field">Новые Cookie для {rKey}
+                          <textarea
+                            value={draft.cookies}
+                            onChange={(e) => updateRoleDraft(rKey, 'cookies', e.target.value)}
+                            placeholder={placeholder}
+                            spellCheck={false}
+                          />
+                        </label>
+                        <label className="field">Доп. заголовки (Authorization, X-CSRF-Token — по одному на строку)
+                          <textarea
+                            value={draft.headers}
+                            onChange={(e) => updateRoleDraft(rKey, 'headers', e.target.value)}
+                            placeholder="Authorization: Bearer ..."
+                            spellCheck={false}
+                          />
+                        </label>
+                      </div>
+                      <div className="actions" style={{ marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={savingRole === rKey}
+                          onClick={() => handleSaveRoleToBuffer(rKey, rLvl)}
+                        >
+                          {savingRole === rKey ? 'Сохранение…' : `Обновить «${rKey}» в буфере`}
+                        </button>
+                      </div>
+                    </details>
+                  ) : (
+                    <>
+                      <div className="form-grid">
+                        <label className="field">Cookie для {rKey}
+                          <textarea
+                            value={draft.cookies}
+                            onChange={(e) => updateRoleDraft(rKey, 'cookies', e.target.value)}
+                            placeholder={placeholder}
+                            spellCheck={false}
+                          />
+                        </label>
+                        <label className="field">Доп. заголовки (опционально, по одному на строку)
+                          <textarea
+                            value={draft.headers}
+                            onChange={(e) => updateRoleDraft(rKey, 'headers', e.target.value)}
+                            placeholder="Authorization: Bearer ..."
+                            spellCheck={false}
+                          />
+                        </label>
+                      </div>
+                      <div className="actions" style={{ marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={savingRole === rKey || (!draft.cookies.trim() && !draft.headers.trim())}
+                          onClick={() => handleSaveRoleToBuffer(rKey, rLvl)}
+                        >
+                          {savingRole === rKey ? 'Сохранение…' : `Сохранить «${rKey}» в буфер`}
+                        </button>
+                        <span className="meta">
+                          (либо просто оставьте текст в поле — он автоматически подхватится при нажатии «Запустить RBAC + IDOR»)
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </article>
+              );
+            })}
+
+            {roleEntries
+              .filter(([rname]) => !['admin', 'user', 'user_b'].includes(rname))
+              .map(([rname, rinfo]) => (
+                <article key={rname} className="card detail-block" style={{ background: 'var(--bg)' }}>
+                  <div className="split">
+                    <strong>{rname}</strong>
+                    <div className="actions">
+                      <span className="pill pill-ok">{rinfo.events_count} запр. · кук: {rinfo.cookies_count}</span>
+                      <button
+                        type="button"
+                        className="btn small danger"
+                        onClick={() => handleRemoveRoleFromBuffer(rname)}
+                      >
+                        Очистить
+                      </button>
+                    </div>
+                  </div>
+                  {rinfo.masked_cookies && <p className="mono meta">{rinfo.masked_cookies}</p>}
+                </article>
+              ))}
+          </div>
+        </div>
+
         {!buffer || buffer.unique_endpoints === 0 ? (
-          <Empty icon="code" title="Буфер пока пуст">
+          <Empty icon="code" title="Живой буфер маршрутов пока пуст">
             <p>
-              Укажите свои пути при необходимости, нажмите «Запустить прокси», затем «Запустить браузер через прокси» и откройте разделы стенда.
+              Запустите прокси и браузер выше, чтобы перехватить новые маршруты (либо запустите проверку сразу по накопленным ранее API домена).
             </p>
           </Empty>
         ) : (
           <>
             <p className="meta">
-              Событий принято: <strong>{buffer.total_events}</strong> · Уникальных маршрутов:{' '}
+              Событий в живом буфере: <strong>{buffer.total_events}</strong> · Уникальных маршрутов:{' '}
               <strong>{buffer.unique_endpoints}</strong> · JS-подсказок: <strong>{buffer.js_hints_count}</strong> ·
               Обновлено: {when(buffer.updated_at)}
             </p>
-            <div className="responses">
-              {roleEntries.map(([rname, rinfo]) => (
-                <article key={rname} className="card detail-block" style={{ background: 'var(--bg)' }}>
-                  <div className="split">
-                    <strong>{rname}</strong>
-                    <span className="pill pill-ok">{rinfo.events_count} запр. · кук: {rinfo.cookies_count}</span>
-                  </div>
-                  {rinfo.masked_cookies && <p className="mono meta">{rinfo.masked_cookies}</p>}
-                  {rinfo.header_names?.length > 0 && (
-                    <p className="meta">Заголовки: {rinfo.header_names.join(', ')}</p>
-                  )}
-                </article>
-              ))}
-            </div>
             <details>
               <summary>Последние захваченные маршруты ({buffer.recent_endpoints?.length || 0})</summary>
               <pre>

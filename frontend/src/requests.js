@@ -24,13 +24,40 @@ export async function historyPage(signal, limit, offset = 0, q = '', group = '')
       total: matches.length,
       groups: result.groups || [],
       unassigned_count: result.unassigned_count ?? 0,
+      domains: result.domains || [],
     };
   }
   return {
     ...result,
     groups: result.groups || [],
     unassigned_count: result.unassigned_count ?? 0,
+    domains: result.domains || [],
   };
+}
+
+export async function mergeScansRequest(payload) {
+  const res = await fetch('/api/scans/merge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return readJson(res, 'Не удалось объединить сканы');
+}
+
+export async function setCollectorRoleAuth(payload) {
+  const res = await fetch('/api/collector/role-auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return readJson(res, 'Не удалось сохранить куки роли в буфер');
+}
+
+export async function deleteCollectorRoleAuth(roleName) {
+  const res = await fetch('/api/collector/role-auth/' + encodeURIComponent(roleName), {
+    method: 'DELETE',
+  });
+  return readJson(res, 'Не удалось удалить роль из буфера');
 }
 
 export async function updateScanMeta(scanId, payload) {

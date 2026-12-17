@@ -52,6 +52,14 @@ class LiveTrafficCollector:
             self.js_hints: Set[str] = set()
             self.updated_at: Optional[str] = None
 
+    def remove_role_auth(self, role_name: str) -> bool:
+        with self._lock:
+            removed = self.roles_auth.pop(role_name.strip(), None)
+            if removed is not None:
+                self.updated_at = _utc_now()
+                return True
+            return False
+
     def ingest_events(
         self,
         events: List[Dict[str, Any]],
