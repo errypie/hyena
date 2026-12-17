@@ -102,9 +102,6 @@ export default function App() {
     rps: 30,
   });
 
-  // Uploaded HAR files per role (roleName -> { filename, rawJson, summary })
-  const [harFiles, setHarFiles] = useState({});
-
   const [decisionNote, setDecisionNote] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
   const [llmStatus, setLlmStatus] = useState(null);
@@ -266,75 +263,10 @@ export default function App() {
     setFormState((prev) => ({ ...prev, [key]: val }));
   }
 
-  async function handleHarUpload(roleName, event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setLaunchError('');
-    try {
-      const text = await file.text();
-      const allowedList = formState.allowedHosts
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await fetch('/api/har/inspect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          har_json: text,
-          role_name: roleName,
-          allowed_hosts: allowedList.length > 0 ? allowedList : null,
-        }),
-      });
-      const info = await res.json();
-      if (!res.ok) {
-        setLaunchError(info.detail || 'Ошибка чтения HAR');
-        return;
-      }
-      setHarFiles((prev) => ({
-        ...prev,
-        [roleName]: { filename: file.name, rawJson: text, summary: info },
-      }));
-
-      // Auto-fill Base URL, Cookies, and Auth headers from HAR!
-      setFormState((prev) => {
-        const next = { ...prev };
-        if (!next.baseUrl && info.inferred_base_url) {
-          next.baseUrl = info.inferred_base_url;
-        }
-        if (roleName === 'admin' && !next.adminCookie && info.cookie_string) {
-          next.adminCookie = info.cookie_string;
-        }
-        if (roleName === 'user' && !next.userCookie && info.cookie_string) {
-          next.userCookie = info.cookie_string;
-        }
-        if (roleName === 'user_b' && !next.user_bCookie && info.cookie_string) {
-          next.user_bCookie = info.cookie_string;
-        }
-        const hdrLines = Object.entries(info.extracted_headers || {})
-          .map(([k, v]) => `${k}: ${v}`)
-          .join('\n');
-        if (roleName === 'admin' && !next.adminHeaders && hdrLines) {
-          next.adminHeaders = hdrLines;
-        }
-        if (roleName === 'user' && !next.userHeaders && hdrLines) {
-          next.userHeaders = hdrLines;
-        }
-        if (roleName === 'user_b' && !next.user_bHeaders && hdrLines) {
-          next.user_bHeaders = hdrLines;
-        }
-        return next;
-      });
-    } catch (err) {
-      setLaunchError(`Не удалось прочитать HAR: ${err}`);
-    } finally {
-      event.target.value = '';
-    }
-  }
-
   function buildConfigFromForm() {
     const baseUrl = formState.baseUrl.trim();
     if (!baseUrl) {
-      throw new Error('Укажите Base URL стенда (или загрузите .har — URL подставится сам)');
+      throw new Error('Укажите адрес стенда');
     }
     const allowedHosts = formState.allowedHosts
       .split(',')
@@ -367,7 +299,7 @@ export default function App() {
         extract_auth_from_har: true,
       },
     ];
-    if (formState.user_bCookie.trim() || formState.user_bHeaders.trim() || harFiles.user_b) {
+    if (formState.user_bCookie.trim() || formState.user_bHeaders.trim()) {
       roleList.push({
         name: 'user_b',
         privilege_level: 10,
@@ -456,15 +388,10 @@ export default function App() {
     setLaunchError('');
     setLaunching(true);
     try {
-      const harPayload = {};
-      for (const [roleName, item] of Object.entries(harFiles)) {
-        if (item?.rawJson) harPayload[roleName] = item.rawJson;
-      }
-
       const body =
         modalTab === 'form'
-          ? { config: buildConfigFromForm(), har_uploads: harPayload, use_collector: Boolean(formState.useCollector) }
-          : { config_yaml: configYaml, har_uploads: harPayload, use_collector: Boolean(formState.useCollector) };
+          ? { config: buildConfigFromForm(), use_collector: Boolean(formState.useCollector) }
+          : { config_yaml: configYaml, use_collector: Boolean(formState.useCollector) };
 
       const res = await fetch('/api/scans', {
         method: 'POST',
@@ -542,7 +469,7 @@ export default function App() {
         copiedKey={copiedKey} copyCurl={copyCurl} />}
       {showNewModal && <ScanDialog tab={modalTab} onTab={setModalTab} onClose={() => setShowNewModal(false)}
         configYaml={configYaml} setConfigYaml={setConfigYaml} exampleYaml={exampleYaml} formState={formState}
-        updateForm={updateForm} harFiles={harFiles} handleHarUpload={handleHarUpload} launchError={launchError}
+        updateForm={updateForm} launchError={launchError}
         launching={launching} onStart={handleStartScan} />}
     </Workspace>
   );

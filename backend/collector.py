@@ -1,9 +1,5 @@
-import asyncio
-import json
-import subprocess
 import threading
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -33,9 +29,8 @@ def _utc_now() -> str:
 
 class LiveTrafficCollector:
     """
-    Thread-safe in-memory buffer for live HTTP traffic arriving from:
-      1. `mitm_addon/hyena_reverse_bridge.py` (reverse-proxy localhost ports per role)
-      2. `crawler-node/record_session.mjs` (interactive visible SberBrowser recording)
+    Thread-safe in-memory buffer for live HTTP traffic arriving from
+    `mitm_addon/hyena_forward_bridge.py` (forward-MITM `mitmweb` bridge).
 
     Keeps raw cookies/tokens strictly in memory (never written raw to disk or returned unmasked in status),
     and preserves per-role concrete URLs & JSON samples for Horizontal IDOR (User A <-> User B) testing.
@@ -255,56 +250,3 @@ class LiveTrafficCollector:
                 "endpoints": eps,
                 "js_hints": sorted(self.js_hints),
             }
-
-
-async def run_visible_browser_recorder(
-    target_url: str,
-    role_name: str,
-    collector: LiveTrafficCollector,
-    max_seconds: int = 300,
-    browser_executable_path: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Launch visible SberBrowser/Chrome for interactive login & workflow capture into collector."""
-    script_path = Path(__file__).resolve().parent.parent / "crawler-node" / "record_session.mjs"
-    if not script_path.exists():
-        raise RuntimeError("record_session.mjs not found")
-
-    payload = {
-        "targetUrl": target_url,
-        "role": role_name,
-        "maxSeconds": max_seconds,
-        "browserExecutablePath": browser_executable_path,
-    }
-    proc = await asyncio.create_subprocess_exec(
-        "node",
-        str(script_path),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(json.dumps(payload).encode("utf-8")),
-            timeout=max_seconds + 15.0,
-        )
-    except asyncio.TimeoutError:
-        if proc.returncode is None:
-            proc.kill()
-        raise RuntimeError("Время записи в браузере истекло")
-
-    if proc.returncode != 0:
-        err = stderr.decode("utf-8", errors="replace").strip()[:300]
-        raise RuntimeError(f"Браузер не запустился: {err}")
-
-    data = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
-    ingested = collector.ingest_events(
-        data.get("events") or [],
-        explicit_role=role_name,
-        explicit_cookie=data.get("cookieHeader") or None,
-        explicit_headers=data.get("authHeaders") or None,
-    )
-    return {
-        "role": role_name,
-        "ingested_events": ingested,
-        "cookies_captured": bool(data.get("cookieHeader")),
-    }

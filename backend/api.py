@@ -15,12 +15,12 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .diagnostics import MESSAGES
-from .collector import LiveTrafficCollector, run_visible_browser_recorder
+from .collector import LiveTrafficCollector
 from .config import AppConfig, LLMConfig, RoleConfig, TargetConfig, TLSConfig, load_config_from_yaml_str
 from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite, probe_all_llm_services
+from .mitm_manager import MitmManager, MitmManagerError, MitmStartRequest, MitmStopRequest
 from .rbac_engine import run_scan_pipeline
-from .reverse_proxy import BuiltinReverseProxyManager
 from .storage import Storage
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -28,7 +28,7 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 storage: Optional[Storage] = None
 live_collector = LiveTrafficCollector()
-reverse_proxy = BuiltinReverseProxyManager(live_collector)
+mitm_manager = MitmManager(live_collector)
 _running_tasks: Dict[str, asyncio.Task] = {}
 _stopping: Dict[str, str] = {}
 # Retry only the terminal status write, never the work itself.
@@ -70,7 +70,6 @@ async def lifespan(_app):
     try:
         yield
     finally:
-        await reverse_proxy.stop()
         tasks = list(_running_tasks.items())
         for scan_id, task in tasks:
             if not task.done() and scan_id not in _stopping:
@@ -97,6 +96,11 @@ app.add_middleware(
 
 def api_error(http_status, code, **extra):
     return JSONResponse(status_code=http_status, content={"code": code, "detail": MESSAGES[code], **extra})
+
+
+@app.exception_handler(MitmManagerError)
+async def mitm_manager_failure(_request, exc: MitmManagerError):
+    return JSONResponse(status_code=exc.http_status, content=exc.to_payload())
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -134,22 +138,6 @@ class StartScanRequest(BaseModel):
 class CollectorIngestRequest(BaseModel):
     events: list = []
     role: Optional[str] = None
-
-
-class BrowserRecordRequest(BaseModel):
-    target_url: str
-    role: str = "admin"
-    max_seconds: int = 300
-
-
-class BuiltinProxyStartRequest(BaseModel):
-    target_url: str
-    admin_port: int = 8081
-    user_port: int = 8082
-    user_b_port: int = 8083
-    ca_cert_path: Optional[str] = None
-    client_cert_path: Optional[str] = None
-    client_key_path: Optional[str] = None
 
 
 class CollectorStartScanRequest(BaseModel):
@@ -280,7 +268,7 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
     return {"scan_id": scan_id, "status": "queued"}
 
 
-# ---------------- Live Traffic Collector (mitmproxy reverse-bridge & visible browser recorder) ----------------
+# ---------------- Live Traffic Collector & Forward-MITM Manager ----------------
 
 @app.post("/api/collector/ingest")
 async def collector_ingest(req: CollectorIngestRequest) -> Dict[str, Any]:
@@ -304,56 +292,29 @@ async def collector_clear() -> Dict[str, str]:
     return {"status": "cleared"}
 
 
-@app.get("/api/collector/proxy/status")
-async def collector_proxy_status() -> Dict[str, Any]:
-    return reverse_proxy.status()
+@app.get("/api/mitm/status")
+async def mitm_status() -> Dict[str, Any]:
+    return await mitm_manager.status()
 
 
-@app.post("/api/collector/proxy/start")
-async def collector_proxy_start(req: BuiltinProxyStartRequest) -> Dict[str, Any]:
-    url = req.target_url.strip()
-    if not url.startswith(("http://", "https://")):
-        raise HTTPException(400, "CONFIG_INVALID")
-    ports = {
-        "admin": int(req.admin_port),
-        "user": int(req.user_port),
-        "user_b": int(req.user_b_port),
-    }
-    if len(set(ports.values())) != 3 or any(p < 1024 or p > 65535 for p in ports.values()):
-        raise HTTPException(400, "CONFIG_INVALID")
-    try:
-        return await reverse_proxy.start(
-            target_url=url,
-            role_ports=ports,
-            ca_cert_path=req.ca_cert_path,
-            client_cert_path=req.client_cert_path,
-            client_key_path=req.client_key_path,
-        )
-    except ValueError:
-        raise HTTPException(400, "CONFIG_INVALID") from None
-    except Exception:
-        raise HTTPException(503, "SERVICE_UNAVAILABLE") from None
+@app.post("/api/mitm/start")
+async def mitm_start(req: MitmStartRequest = MitmStartRequest()) -> Dict[str, Any]:
+    return await mitm_manager.start(req)
 
 
-@app.post("/api/collector/proxy/stop")
-async def collector_proxy_stop() -> Dict[str, Any]:
-    return await reverse_proxy.stop()
+@app.post("/api/mitm/stop")
+async def mitm_stop(req: MitmStopRequest = MitmStopRequest()) -> Dict[str, Any]:
+    return await mitm_manager.stop(stop_browser=req.stop_browser)
 
 
-@app.post("/api/collector/browser-record")
-async def collector_browser_record(req: BrowserRecordRequest) -> Dict[str, Any]:
-    url = req.target_url.strip()
-    if not url.startswith(("http://", "https://")):
-        raise HTTPException(400, "CONFIG_INVALID")
-    try:
-        return await run_visible_browser_recorder(
-            target_url=url,
-            role_name=req.role.strip() or "admin",
-            collector=live_collector,
-            max_seconds=max(30, min(900, req.max_seconds)),
-        )
-    except Exception:
-        raise HTTPException(503, "SERVICE_UNAVAILABLE") from None
+@app.post("/api/mitm/trust-ca")
+async def mitm_trust_ca() -> Dict[str, Any]:
+    return await mitm_manager.trust_ca()
+
+
+@app.post("/api/mitm/untrust-ca")
+async def mitm_untrust_ca() -> Dict[str, Any]:
+    return await mitm_manager.untrust_ca()
 
 
 @app.post("/api/collector/start-scan")
@@ -515,6 +476,15 @@ async def export_report(
             lines.append("")
 
     return PlainTextResponse("\n".join(lines), media_type="text/markdown; charset=utf-8")
+
+
+@app.api_route(
+    "/api/{unknown_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+async def unknown_api_route(unknown_path: str) -> Any:
+    raise HTTPException(404, "NOT_FOUND")
 
 
 # Serve built React frontend if available (100% offline, no external CDNs)

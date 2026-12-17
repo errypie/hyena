@@ -1,19 +1,9 @@
 import React from 'react';
 import { Dialog, Icon } from './ui';
 
-function Attachment({ role, file, onUpload }) {
-  return <div className="actions">
-    {file && <span className="meta ok">{file.filename} · {file.summary.endpoints_count} API</span>}
-    <label className="btn small attachment">
-      <Icon name="upload" size={16} />Загрузить {role}.har
-      <input type="file" accept=".har,.json" onChange={e => onUpload(role, e)} />
-    </label>
-  </div>;
-}
-
 const options = [
   ['checkIdor', 'Горизонтальный IDOR / BOLA (чужие ID объектов)'],
-  ['useCollector', 'Подтянуть трафик и куки из буфера mitmproxy'],
+  ['useCollector', 'Подтянуть трафик и куки из буфера MITM-коллектора'],
   ['usePlaywrightSpa', 'Playwright для SPA (кликает меню, вкладки, строки)'],
   ['chainApiResponses', 'Цепочечный обход API по ID из JSON-ответов'],
   ['parseJsChunks', 'Анализ JS-чанков (Webpack/Vite)'],
@@ -21,12 +11,11 @@ const options = [
   ['llmEnabled', 'Оценка нейросетью (Qwen :4170 / GigaCode :8765)'],
   ['alwaysAnalyze', 'Всегда оценивать каждый ответ моделью (отсеивает 200→404)'],
   ['verifySsl', 'Проверять сертификат TLS'],
-  ['allowMutating', 'Повторять POST/PUT из HAR (только на стенде)'],
+  ['allowMutating', 'Повторять POST/PUT-запросы (только на стенде)'],
 ];
 
 export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigYaml, exampleYaml, formState,
-  updateForm, harFiles, handleHarUpload, launchError, launching, onStart }) {
-  const attachment = role => <Attachment key={role} role={role} file={harFiles[role]} onUpload={handleHarUpload} />;
+  updateForm, launchError, launching, onStart }) {
   function field(key, label, placeholder = '', Element = 'input') {
     return <label className="field">{label}
       <Element value={formState[key]} placeholder={placeholder} autoComplete="off" spellCheck={false}
@@ -36,7 +25,7 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
   return <Dialog title="Новый фоновый скан" variant="scan-dialog" onClose={onClose}>
     <div className="dialog-tabs">
       <div className="segments" role="group" aria-label="Конфигурация">
-        <button aria-pressed={tab === 'form'} onClick={() => onTab('form')}>Форма и HAR</button>
+        <button aria-pressed={tab === 'form'} onClick={() => onTab('form')}>Форма</button>
         <button aria-pressed={tab === 'yaml'} onClick={() => onTab('yaml')}>YAML</button>
       </div>
       {tab === 'yaml' && exampleYaml && <button className="btn small" onClick={() => setConfigYaml(exampleYaml)}>Шаблон для стенда</button>}
@@ -59,7 +48,6 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
         ].map(([role, title, lvl]) => <section key={role} className="card role-card">
           <div className="split">
             <h3>{title} <span className="meta mono">{role} · {lvl}</span></h3>
-            {attachment(role)}
           </div>
           <div className="form-grid">
             {field(role + 'Cookie', 'Cookie', role === 'user_b' ? 'Оставьте пустым, если проверяете только 2 роли' : '', 'textarea')}
@@ -92,7 +80,6 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
           </div>
         </section>
       </> : <>
-        <div className="actions">{['admin', 'user'].map(attachment)}</div>
         <textarea className="yaml" aria-label="Конфигурация YAML" value={configYaml} onChange={e => setConfigYaml(e.target.value)} spellCheck={false} />
       </>}
     </div>
