@@ -9,15 +9,60 @@ export async function readJson(response, fallback) {
   return data;
 }
 
-export async function historyPage(signal, limit, offset = 0, q = '') {
+export async function historyPage(signal, limit, offset = 0, q = '', group = '') {
   const params = new URLSearchParams({ limit, offset, q });
+  if (group) params.set('group', group);
   const result = await readJson(await fetch('/api/scans?' + params, { signal }), 'Не удалось загрузить историю');
   if (!Array.isArray(result.scans)) throw new Error('Некорректный ответ сервера');
-  // Legacy servers and the read-only preview only return an unpaged list.
   if (!Number.isInteger(result.total)) {
     const term = q.trim().toLowerCase();
-    const matches = result.scans.filter(s => [s.target_name, s.base_url].join(' ').toLowerCase().includes(term));
-    return { scans: matches.slice(offset, offset + limit), total: matches.length };
+    const matches = result.scans.filter(s =>
+      [s.target_name, s.base_url, s.group_name].join(' ').toLowerCase().includes(term)
+    );
+    return {
+      scans: matches.slice(offset, offset + limit),
+      total: matches.length,
+      groups: result.groups || [],
+      unassigned_count: result.unassigned_count ?? 0,
+    };
   }
-  return result;
+  return {
+    ...result,
+    groups: result.groups || [],
+    unassigned_count: result.unassigned_count ?? 0,
+  };
+}
+
+export async function updateScanMeta(scanId, payload) {
+  const res = await fetch('/api/scans/' + encodeURIComponent(scanId), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return readJson(res, 'Не удалось обновить скан');
+}
+
+export async function deleteScanById(scanId) {
+  const res = await fetch('/api/scans/' + encodeURIComponent(scanId), {
+    method: 'DELETE',
+  });
+  return readJson(res, 'Не удалось удалить скан');
+}
+
+export async function renameScanGroup(oldName, newName) {
+  const res = await fetch('/api/scans/groups/rename', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ old_name: oldName, new_name: newName }),
+  });
+  return readJson(res, 'Не удалось переименовать группу');
+}
+
+export async function deleteScanGroup(groupName) {
+  const res = await fetch('/api/scans/groups/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group_name: groupName }),
+  });
+  return readJson(res, 'Не удалось удалить группу сканов');
 }

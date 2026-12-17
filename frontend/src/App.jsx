@@ -27,6 +27,7 @@ function parseHeadersInput(raw) {
 
 export default function App() {
   const [scans, setScans] = useState([]);
+  const [knownGroups, setKnownGroups] = useState([]);
   const [selectedScanId, setSelectedScanId] = useState(null);
   const [matrix, setMatrix] = useState(null);
   const [selectedRowId, setSelectedRowId] = useState(null);
@@ -70,6 +71,7 @@ export default function App() {
 
   const [formState, setFormState] = useState({
     targetName: 'Staging Portal',
+    groupName: '',
     baseUrl: '',
     allowedHosts: '',
     seedPaths: '/, /admin, /dashboard',
@@ -143,10 +145,14 @@ export default function App() {
     let timer;
     async function recent() {
       try {
-        const { scans: items } = await historyPage(signal, 6);
+        const { scans: items, groups: grpList } = await historyPage(signal, 6);
         if (signal.aborted) return;
         setScans(items);
-        setSelectedScanId(id => id || items[0]?.id || null);
+        setKnownGroups(grpList || []);
+        setSelectedScanId(id => {
+          if (!id) return items[0]?.id || null;
+          return id;
+        });
         setLoadError('');
         if (items.some(isActive)) timer = setTimeout(recent, 2500);
       } catch (e) {
@@ -388,10 +394,11 @@ export default function App() {
     setLaunchError('');
     setLaunching(true);
     try {
+      const grp = (formState.groupName || '').trim();
       const body =
         modalTab === 'form'
-          ? { config: buildConfigFromForm(), use_collector: Boolean(formState.useCollector) }
-          : { config_yaml: configYaml, use_collector: Boolean(formState.useCollector) };
+          ? { config: buildConfigFromForm(), use_collector: Boolean(formState.useCollector), group_name: grp }
+          : { config_yaml: configYaml, use_collector: Boolean(formState.useCollector), group_name: grp };
 
       const res = await fetch('/api/scans', {
         method: 'POST',
@@ -437,6 +444,26 @@ export default function App() {
     setTimeout(() => setCopiedKey(''), 1500);
   }
 
+  async function handleScanRemoved(deletedId) {
+    setSelectedRowId(null);
+    try {
+      const { scans: items, groups: grpList } = await historyPage(undefined, 6);
+      setScans(items);
+      setKnownGroups(grpList || []);
+      if (!deletedId || selectedScanId === deletedId || !items.some(s => s.id === selectedScanId)) {
+        const nextId = items[0]?.id || null;
+        setSelectedScanId(nextId);
+        if (!nextId) setMatrix(null);
+      }
+    } catch {
+      if (!deletedId || selectedScanId === deletedId) {
+        setSelectedScanId(null);
+        setMatrix(null);
+      }
+    }
+    setRecentRevision(n => n + 1);
+  }
+
   function openNew() {
     setLaunchError('');
     setShowNewModal(true);
@@ -455,21 +482,22 @@ export default function App() {
         <span>{error}. Показаны последние доступные данные.</span>{refresh}
       </div>}
       {unavailable && page !== 'collector' ? <Empty title={error} icon="pulse"><p>Проверьте соединение с сервером Hyena.</p>{refresh}</Empty>
-        : page === 'collector' ? <Collector onStarted={(sid) => { setRecentRevision(n => n + 1); selectScan(sid); }} />
+        : page === 'collector' ? <Collector knownGroups={knownGroups} onStarted={(sid) => { setRecentRevision(n => n + 1); selectScan(sid); }} />
         : loading || (page !== 'history' && selectedScanId && !scan) ?
           <div className="card skeleton" role="status" aria-label="Загрузка" />
-        : page === 'history' ? <History onSelect={selectScan} onNew={openNew} />
+        : page === 'history' ? <History onSelect={selectScan} onNew={openNew} onChanged={() => { setRecentRevision(n => n + 1); setMatrixRevision(n => n + 1); }} onDeletedScan={handleScanRemoved} />
         : page === 'log' ? <Journal scans={scans} scan={scan} onSelect={id => selectScan(id, false)} />
         : !scan ? <Welcome onNew={openNew} />
         : <Matrix key={scan.id} onRefresh={() => setMatrixRevision(n => n + 1)} scan={scan} stats={stats} roles={roles} filteredRows={filteredRows}
             filterMode={filterMode} setFilterMode={setFilterMode} searchText={searchText} setSearchText={setSearchText}
-            onSelect={setSelectedRowId} onNew={openNew} />}
+            onSelect={setSelectedRowId} onNew={openNew} knownGroups={knownGroups}
+            onMetaChanged={() => setRecentRevision(n => n + 1)} onDeleted={handleScanRemoved} />}
       {selectedRow && <RowDetails key={selectedRow.id} row={selectedRow} roles={roles} active={isActive(scan)} onClose={() => setSelectedRowId(null)}
         decisionNote={decisionNote} setDecisionNote={setDecisionNote} handleSaveDecision={handleSaveDecision}
         copiedKey={copiedKey} copyCurl={copyCurl} />}
       {showNewModal && <ScanDialog tab={modalTab} onTab={setModalTab} onClose={() => setShowNewModal(false)}
         configYaml={configYaml} setConfigYaml={setConfigYaml} exampleYaml={exampleYaml} formState={formState}
-        updateForm={updateForm} launchError={launchError}
+        updateForm={updateForm} knownGroups={knownGroups} launchError={launchError}
         launching={launching} onStart={handleStartScan} />}
     </Workspace>
   );

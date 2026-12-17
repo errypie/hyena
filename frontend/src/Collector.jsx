@@ -37,7 +37,7 @@ function PathHint({ info, pendingLabel }) {
   );
 }
 
-export function Collector({ onStarted }) {
+export function Collector({ onStarted, knownGroups = [] }) {
   const [mitmStatus, setMitmStatus] = useState(null);
   const [hydrated, setHydrated] = useState(false);
 
@@ -61,6 +61,8 @@ export function Collector({ onStarted }) {
   const [hyenaUrl, setHyenaUrl] = useState('http://127.0.0.1:8000');
 
   const [targetName, setTargetName] = useState('Kalita IFT — MITM');
+  const [groupName, setGroupName] = useState('');
+  const [copiedWebUrl, setCopiedWebUrl] = useState(false);
   const [fuzzingEnabled, setFuzzingEnabled] = useState(true);
   const [checkIdor, setCheckIdor] = useState(true);
   const [stopBrowserToo, setStopBrowserToo] = useState(false);
@@ -346,6 +348,7 @@ export function Collector({ onStarted }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target_name: targetName.trim() || firstHost || 'MITM Scan',
+          group_name: groupName.trim(),
           base_url: baseUrl,
           crawl_enabled: false,
           fuzzing_enabled: fuzzingEnabled,
@@ -369,7 +372,14 @@ export function Collector({ onStarted }) {
   const buffer = mitmStatus?.buffer;
   const roleEntries = Object.entries(buffer?.roles || {});
   const activeWebPort = mw?.web_port || Number(webPort) || 8881;
-  const mitmWebUrl = `http://127.0.0.1:${activeWebPort}`;
+  const mitmWebUrl = mw?.web_url || `http://127.0.0.1:${activeWebPort}/`;
+  const hasWebToken = Boolean(mw?.web_token_present);
+
+  function handleCopyWebUrl() {
+    navigator.clipboard?.writeText(mitmWebUrl);
+    setCopiedWebUrl(true);
+    setTimeout(() => setCopiedWebUrl(false), 1600);
+  }
 
   return <>
     <header className="page-head">
@@ -647,9 +657,17 @@ export function Collector({ onStarted }) {
           </button>
 
           {mw?.running && (
-            <a className="btn small" href={mitmWebUrl} target="_blank" rel="noreferrer">
-              Открыть UI mitmweb ({mitmWebUrl})
-            </a>
+            <>
+              <a className="btn small" href={mitmWebUrl} target="_blank" rel="noreferrer">
+                {hasWebToken
+                  ? `Открыть UI mitmweb (:${activeWebPort} · с токеном)`
+                  : `Открыть UI mitmweb (:${activeWebPort})`}
+              </a>
+              <button className="btn small" type="button" onClick={handleCopyWebUrl}>
+                <Icon name="copy" size={16} />
+                {copiedWebUrl ? 'Ссылка скопирована' : 'Копировать ссылку UI'}
+              </button>
+            </>
           )}
         </div>
 
@@ -658,7 +676,7 @@ export function Collector({ onStarted }) {
           <dd className="mono">
             127.0.0.1:{mw?.proxy_port || proxyPort} · UI{' '}
             <a href={mitmWebUrl} target="_blank" rel="noreferrer" className="info">
-              {mitmWebUrl}
+              {hasWebToken ? `http://127.0.0.1:${activeWebPort}/?token=…` : `http://127.0.0.1:${activeWebPort}/`}
             </a>
             {mw?.running ? ` · PID ${mw.pid} · аптайм ${formatUptime(mw.uptime_s)}` : ' · остановлен'}
           </dd>
@@ -712,6 +730,19 @@ export function Collector({ onStarted }) {
               onChange={(e) => setTargetName(e.target.value)}
               placeholder="Kalita IFT — MITM"
             />
+          </label>
+          <label className="field">Группа скана (опционально)
+            <input
+              list="hyena-collector-groups"
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+              placeholder="Например: Kalita IFT · Релиз 2.4"
+            />
+            <datalist id="hyena-collector-groups">
+              {knownGroups.map((g) => (
+                <option key={g.name} value={g.name} />
+              ))}
+            </datalist>
           </label>
           <label className="field">Определённый базовый адрес стенда
             <input

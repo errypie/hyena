@@ -18,6 +18,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _clean_group_name(value: Optional[str]) -> str:
+    return " ".join(str(value or "").strip().split())[:120]
+
+
 class Storage:
     """Thread-safe SQLite store (WAL mode) for scans, API map, role diffs, and analyst decisions."""
 
@@ -52,6 +56,7 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS scans (
                     id TEXT PRIMARY KEY,
                     target_name TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '',
                     base_url TEXT NOT NULL,
                     status TEXT NOT NULL,
                     owner_pid INTEGER,
@@ -153,8 +158,11 @@ class Storage:
                 """
             )
             conn.execute("BEGIN IMMEDIATE")
-            if "owner_pid" not in {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}:
+            scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}
+            if "owner_pid" not in scan_cols:
                 conn.execute("ALTER TABLE scans ADD COLUMN owner_pid INTEGER")
+            if "group_name" not in scan_cols:
+                conn.execute("ALTER TABLE scans ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS scan_log_history ON scan_logs(scan_id, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS scan_history ON scans(created_at DESC, id DESC)")
             # Safe migration for existing databases created before sample_body / per-role request / effective_status support
@@ -222,16 +230,31 @@ class Storage:
             )
 
     def create_scan(
-        self, scan_id: str, target_name: str, base_url: str, config_dict: Dict[str, Any]
+        self,
+        scan_id: str,
+        target_name: str,
+        base_url: str,
+        config_dict: Dict[str, Any],
+        group_name: str = "",
     ) -> None:
         now = _utc_now()
+        clean_grp = _clean_group_name(group_name)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO scans (id, owner_pid, target_name, base_url, status, phase, progress, config_json, stats_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'queued', 'initializing', 0, ?, '{}', ?, ?)
+                INSERT INTO scans (id, owner_pid, target_name, group_name, base_url, status, phase, progress, config_json, stats_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'queued', 'initializing', 0, ?, '{}', ?, ?)
                 """,
-                (scan_id, os.getpid(), target_name, base_url, json.dumps(role_metadata(config_dict), ensure_ascii=False), now, now),
+                (
+                    scan_id,
+                    os.getpid(),
+                    target_name,
+                    clean_grp,
+                    base_url,
+                    json.dumps(role_metadata(config_dict), ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
 
     def update_scan(
@@ -280,22 +303,111 @@ class Storage:
                 (scan_id, level, report_log(message, level), _utc_now()),
             )
 
-    def history(self, limit: Optional[int] = None, offset: int = 0, query: str = "") -> Dict[str, Any]:
-        where = ""
-        params = []
+    def history(
+        self,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        query: str = "",
+        group: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clauses: List[str] = []
+        params: List[Any] = []
         if query.strip():
-            where = " WHERE instr(casefold(target_name), ?) OR instr(casefold(base_url), ?)"
-            params = [query.strip().casefold()] * 2
+            term = query.strip().casefold()
+            clauses.append(
+                "(instr(casefold(target_name), ?) OR instr(casefold(base_url), ?) OR instr(casefold(COALESCE(group_name, '')), ?))"
+            )
+            params.extend([term, term, term])
+        if group is not None and group != "":
+            if group == "__none__":
+                clauses.append("COALESCE(group_name, '') = ''")
+            else:
+                clauses.append("COALESCE(group_name, '') = ?")
+                params.append(_clean_group_name(group))
+
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock, self._connect() as conn:
             conn.create_function("casefold", 1, str.casefold)
             conn.execute("BEGIN")
             total = conn.execute("SELECT COUNT(*) FROM scans" + where, params).fetchone()[0]
             rows = conn.execute(
-                "SELECT id, target_name, base_url, status, phase, progress, stats_json, error, created_at, updated_at "
+                "SELECT id, target_name, COALESCE(group_name, '') AS group_name, base_url, status, phase, progress, stats_json, error, created_at, updated_at "
                 "FROM scans" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*params, limit if limit is not None else -1, offset),
             ).fetchall()
-        return {"scans": [scan_record(dict(r)) for r in rows], "total": total, "offset": offset, "limit": limit}
+            grp_rows = conn.execute(
+                "SELECT COALESCE(group_name, '') AS g, COUNT(*) AS cnt FROM scans GROUP BY COALESCE(group_name, '') ORDER BY casefold(COALESCE(group_name, '')) ASC"
+            ).fetchall()
+
+        groups = [{"name": r["g"], "count": int(r["cnt"])} for r in grp_rows if r["g"]]
+        unassigned_count = sum(int(r["cnt"]) for r in grp_rows if not r["g"])
+        return {
+            "scans": [scan_record(dict(r)) for r in rows],
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "groups": groups,
+            "unassigned_count": unassigned_count,
+        }
+
+    def update_scan_metadata(
+        self,
+        scan_id: str,
+        *,
+        group_name: Optional[str] = None,
+        target_name: Optional[str] = None,
+    ) -> bool:
+        fields: List[str] = ["updated_at = ?"]
+        values: List[Any] = [_utc_now()]
+        if group_name is not None:
+            fields.append("group_name = ?")
+            values.append(_clean_group_name(group_name))
+        if target_name is not None:
+            cleaned_title = " ".join(str(target_name).strip().split())[:200]
+            if not cleaned_title:
+                raise ValueError("Empty target_name")
+            fields.append("target_name = ?")
+            values.append(cleaned_title)
+        values.append(scan_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE scans SET {', '.join(fields)} WHERE id = ?", values)
+            return cur.rowcount > 0
+
+    def rename_group(self, old_name: str, new_name: str) -> int:
+        src = _clean_group_name(old_name)
+        if not src:
+            return 0
+        dst = _clean_group_name(new_name)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE scans SET group_name = ?, updated_at = ? WHERE COALESCE(group_name, '') = ?",
+                (dst, _utc_now(), src),
+            )
+            return int(cur.rowcount or 0)
+
+    def list_scan_ids_by_group(self, group_name: str) -> List[str]:
+        grp = _clean_group_name(group_name)
+        if not grp:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM scans WHERE COALESCE(group_name, '') = ?",
+                (grp,),
+            ).fetchall()
+            return [str(r["id"]) for r in rows]
+
+    def delete_scan(self, scan_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute("SELECT 1 FROM scans WHERE id = ?", (scan_id,)).fetchone()
+            if not exists:
+                return False
+            conn.execute("DELETE FROM role_responses WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM assessments WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM endpoints WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM scan_logs WHERE scan_id = ?", (scan_id,))
+            conn.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
+            return True
 
     def list_scans(self) -> List[Dict[str, Any]]:
         return self.history()["scans"]
@@ -313,6 +425,7 @@ class Storage:
             (scan_id,),
         ).fetchall()
         data = scan_record(dict(row))
+        data["group_name"] = data.get("group_name") or ""
         data["logs"] = [dict(log, message=report_log(log["message"], log["level"])) for log in reversed(logs)]
         return data
 
@@ -627,6 +740,7 @@ class Storage:
             "scan": {
                 "id": scan["id"],
                 "target_name": scan["target_name"],
+                "group_name": scan.get("group_name") or "",
                 "base_url": scan["base_url"],
                 "status": scan["status"],
                 "phase": scan["phase"],

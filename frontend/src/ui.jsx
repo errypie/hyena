@@ -19,6 +19,8 @@ const paths = {
   copy: 'M11 9h8q2 0 2 2v8q0 2-2 2h-8q-2 0-2-2v-8q0-2 2-2ZM5 15V5a1 1 0 0 1 1-1h10',
   upload: 'M12 15V3m-5 5 5-5 5 5M4 16v3q0 1 1 1h14q1 0 1-1v-3',
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z',
 };
 export function Icon({ name, size = 20 }) {
   return <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor"

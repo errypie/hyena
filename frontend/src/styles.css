@@ -139,10 +139,16 @@ nav a[aria-current] { color: var(--accent); background: var(--card); }
 
 /* History and journal */
 .history { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
-.history-item { text-align: left; padding: 20px; }
-.history-item .split:first-child { font-size: 17px; margin-bottom: 8px; }
-.history-item .split:last-child { color: var(--fill); font-size: 13px; }
+.history-item { display: flex; flex-direction: column; justify-content: space-between; text-align: left; padding: 18px 20px 14px; transition: background-color .15s; }
+.history-open { display: block; width: 100%; text-align: left; }
+.history-open .split:first-child { font-size: 17px; margin-bottom: 8px; }
+.history-open .split:last-child { color: var(--fill); font-size: 13px; }
 .history-item b { color: var(--text); margin-left: 4px; }
+.history-actions { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.history-actions .btn.small { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.group-section { display: flex; flex-direction: column; gap: 12px; }
+.group-head { padding: 4px 2px; flex-wrap: wrap; gap: 10px; }
+.group-head h3 { margin: 0; font-size: 16px; }
 .progress { height: 6px; overflow: hidden; background: var(--line); border-radius: 10px; margin: 16px 0; }
 .progress > div { height: 100%; background: var(--accent); border-radius: inherit; transition: width .3s; }
 .progress:last-child { margin-bottom: 0; }

@@ -220,6 +220,8 @@ class MitmManagerAndApiTests(unittest.TestCase):
             s2.bind((host, w_port))
             s2.listen(5)
 
+            print(f"Web server listening at http://127.0.0.1:{{w_port}}/?token=tok_mitm_ui_998877", flush=True)
+
             with open({str(self.mitm_state_file)!r}, "w", encoding="utf-8") as fh:
                 json.dump({{
                     "args": args,
@@ -357,6 +359,8 @@ class MitmManagerAndApiTests(unittest.TestCase):
         self.assertTrue(body["mitmweb"]["running"])
         self.assertEqual(body["mitmweb"]["proxy_port"], p_port)
         self.assertEqual(body["mitmweb"]["listen_host"], "127.0.0.1")
+        self.assertTrue(body["mitmweb"]["web_token_present"])
+        self.assertEqual(body["mitmweb"]["web_url"], f"http://127.0.0.1:{w_port}/?token=tok_mitm_ui_998877")
         self.assertTrue(self.pid_file.is_file())
 
         spawned = json.loads(self.mitm_state_file.read_text(encoding="utf-8"))
@@ -382,6 +386,7 @@ class MitmManagerAndApiTests(unittest.TestCase):
             st = self.client.get("/api/mitm/status").json()
             self.assertTrue(st["mitmweb"]["running"])
             self.assertEqual(st["mitmweb"]["pid"], body["mitmweb"]["pid"])
+            self.assertEqual(st["mitmweb"]["web_url"], f"http://127.0.0.1:{w_port}/?token=tok_mitm_ui_998877")
 
         # Остановка освобождает порты и удаляет pid-файл
         r_stop = self.client.post("/api/mitm/stop", json={"stop_browser": False})
@@ -533,3 +538,87 @@ class MitmManagerAndApiTests(unittest.TestCase):
             reloaded_st = self.client.get("/api/mitm/status").json()
             self.assertEqual(reloaded_st["settings"]["mitmweb_bin"], str(custom_proj))
             self.assertTrue(reloaded_st["ca_trusted"])
+
+
+class ScanGroupsAndDeletionTests(unittest.TestCase):
+    def setUp(self):
+        from backend.storage import Storage
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_path = Path(tmp.name) / "groups.sqlite"
+        self.store = Storage(str(self.db_path))
+
+        self.patch_store = patch.object(api, "storage", self.store)
+        self.patch_store.start()
+        self.addCleanup(self.patch_store.stop)
+
+        self.client_ctx = TestClient(api.app, raise_server_exceptions=False)
+        self.client = self.client_ctx.__enter__()
+        self.addCleanup(lambda: self.client_ctx.__exit__(None, None, None))
+
+    def _seed_scan(self, scan_id: str, title: str, group: str = ""):
+        cfg = {"roles": [{"name": "admin", "privilege_level": 100}]}
+        self.store.create_scan(scan_id, title, "https://kalita-ift.delta.sbrf.ru", cfg, group_name=group)
+        ep_id = self.store.upsert_endpoint(scan_id, "GET", "/api/v1/items", "/api/v1/items", "live-proxy", "admin")
+        self.store.save_role_response(
+            scan_id,
+            ep_id,
+            {"role_name": "admin", "privilege_level": 100, "status_code": 200, "body_preview": "ok", "body_size": 2},
+        )
+        self.store.save_assessment(scan_id, ep_id, {"verdict": "OK_PROTECTED", "severity": "info", "confidence": 0.9})
+        self.store.add_log(scan_id, "Scan started", "INFO")
+
+    def test_group_create_filter_rename_ungroup_and_delete_scans(self):
+        self._seed_scan("s1", "Скан 1", group="Kalita Релиз 1")
+        self._seed_scan("s2", "Скан 2", group="Kalita Релиз 1")
+        self._seed_scan("s3", "Скан без группы", group="")
+        self.store.set_human_decision("https://kalita-ift.delta.sbrf.ru", "GET", "/api/v1/items", "expected_ok")
+
+        # 1. Список групп и фильтрация по группе / без группы
+        all_res = self.client.get("/api/scans").json()
+        self.assertEqual(all_res["total"], 3)
+        self.assertEqual(all_res["groups"], [{"name": "Kalita Релиз 1", "count": 2}])
+        self.assertEqual(all_res["unassigned_count"], 1)
+
+        grp_res = self.client.get("/api/scans", params={"group": "Kalita Релиз 1"}).json()
+        self.assertEqual(grp_res["total"], 2)
+
+        none_res = self.client.get("/api/scans", params={"group": "__none__"}).json()
+        self.assertEqual(none_res["total"], 1)
+        self.assertEqual(none_res["scans"][0]["id"], "s3")
+
+        # 2. Перенос скана в группу через PATCH /api/scans/{id}
+        patch_res = self.client.patch(
+            "/api/scans/s3",
+            json={"group_name": "Отдельная группа", "target_name": "Скан 3 обновлённый"},
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        m3 = self.client.get("/api/scans/s3/matrix").json()
+        self.assertEqual(m3["scan"]["group_name"], "Отдельная группа")
+        self.assertEqual(m3["scan"]["target_name"], "Скан 3 обновлённый")
+
+        # 3. Переименование группы
+        ren_res = self.client.post(
+            "/api/scans/groups/rename",
+            json={"old_name": "Kalita Релиз 1", "new_name": "Kalita Релиз 2"},
+        )
+        self.assertEqual(ren_res.status_code, 200)
+        self.assertEqual(ren_res.json()["updated_count"], 2)
+        self.assertEqual(self.client.get("/api/scans/s1/matrix").json()["scan"]["group_name"], "Kalita Релиз 2")
+
+        # 4. Удаление одного скана (со всеми дочерними таблицами, но с сохранением human_decisions)
+        del_one = self.client.delete("/api/scans/s3")
+        self.assertEqual(del_one.status_code, 200)
+        self.assertEqual(self.client.get("/api/scans/s3/matrix").status_code, 404)
+        self.assertEqual(self.client.delete("/api/scans/s3").status_code, 404)
+
+        # Решение аналитика для s1 сохранилось
+        m1 = self.client.get("/api/scans/s1/matrix").json()
+        self.assertEqual(m1["rows"][0]["human_decision"]["decision"], "expected_ok")
+
+        # 5. Удаление всех сканов группы целиком
+        del_grp = self.client.post("/api/scans/groups/delete", json={"group_name": "Kalita Релиз 2"})
+        self.assertEqual(del_grp.status_code, 200)
+        self.assertEqual(del_grp.json()["deleted_count"], 2)
+        self.assertEqual(self.client.get("/api/scans").json()["total"], 0)

@@ -140,6 +140,21 @@ class StartScanRequest(BaseModel):
     # role_name -> raw HAR JSON string (uploaded from DevTools via Web UI)
     har_uploads: Optional[Dict[str, str]] = None
     use_collector: bool = False
+    group_name: str = ""
+
+
+class UpdateScanMetaRequest(BaseModel):
+    group_name: Optional[str] = None
+    target_name: Optional[str] = None
+
+
+class RenameGroupRequest(BaseModel):
+    old_name: str
+    new_name: str = ""
+
+
+class DeleteGroupRequest(BaseModel):
+    group_name: str
 
 
 class CollectorIngestRequest(BaseModel):
@@ -149,6 +164,7 @@ class CollectorIngestRequest(BaseModel):
 
 class CollectorStartScanRequest(BaseModel):
     target_name: str = "Live Proxy Scan"
+    group_name: str = ""
     base_url: Optional[str] = None
     crawl_enabled: bool = False
     fuzzing_enabled: bool = True
@@ -213,8 +229,9 @@ async def list_scans(
     limit: Optional[int] = Query(None, ge=1, le=100),
     offset: int = Query(0, ge=0, le=2**31 - 1),
     q: str = Query("", max_length=256),
+    group: str = Query("", max_length=120),
 ) -> Dict[str, Any]:
-    return await asyncio.to_thread(get_store().history, limit, offset, q)
+    return await asyncio.to_thread(get_store().history, limit, offset, q, group)
 
 
 @app.post("/api/har/inspect")
@@ -263,7 +280,7 @@ async def start_scan(req: StartScanRequest) -> Dict[str, Any]:
 
     scan_id = uuid.uuid4().hex[:12]
     store = get_store()
-    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
+    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump(), group_name=req.group_name)
 
     snap = live_collector.export_for_scan() if req.use_collector else None
     task = asyncio.create_task(
@@ -368,12 +385,77 @@ async def collector_start_scan(req: CollectorStartScanRequest) -> Dict[str, Any]
 
     scan_id = uuid.uuid4().hex[:12]
     store = get_store()
-    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump())
+    store.create_scan(scan_id, cfg.target.name, cfg.target.base_url, cfg.model_dump(), group_name=req.group_name)
 
     task = asyncio.create_task(run_scan_pipeline(scan_id, cfg, store, collector_snapshot=snap))
     _running_tasks[scan_id] = task
     task.add_done_callback(lambda done: task_done(scan_id, done, store))
     return {"scan_id": scan_id, "status": "queued"}
+
+
+async def _stop_and_delete_scan(scan_id: str, store: Storage) -> bool:
+    task = _running_tasks.get(scan_id)
+    if task and not task.done():
+        _stopping[scan_id] = "cancelled"
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
+    _running_tasks.pop(scan_id, None)
+    _stopping.pop(scan_id, None)
+    _pending_finishes.pop(scan_id, None)
+    return await asyncio.to_thread(store.delete_scan, scan_id)
+
+
+@app.patch("/api/scans/{scan_id}")
+async def update_scan_meta(scan_id: str, req: UpdateScanMetaRequest) -> Dict[str, Any]:
+    if req.group_name is None and req.target_name is None:
+        raise HTTPException(400, "CONFIG_INVALID")
+    store = get_store()
+    try:
+        updated = await asyncio.to_thread(
+            store.update_scan_metadata,
+            scan_id,
+            group_name=req.group_name,
+            target_name=req.target_name,
+        )
+    except ValueError:
+        raise HTTPException(400, "CONFIG_INVALID") from None
+    if not updated:
+        raise HTTPException(404, "NOT_FOUND")
+    scan = await asyncio.to_thread(store.get_scan, scan_id)
+    return {"status": "updated", "scan": scan}
+
+
+@app.delete("/api/scans/{scan_id}")
+async def delete_scan(scan_id: str) -> Dict[str, Any]:
+    store = get_store()
+    deleted = await _stop_and_delete_scan(scan_id, store)
+    if not deleted:
+        raise HTTPException(404, "NOT_FOUND")
+    return {"status": "deleted", "scan_id": scan_id}
+
+
+@app.post("/api/scans/groups/rename")
+async def rename_scan_group(req: RenameGroupRequest) -> Dict[str, Any]:
+    if not req.old_name or not req.old_name.strip():
+        raise HTTPException(400, "CONFIG_INVALID")
+    count = await asyncio.to_thread(get_store().rename_group, req.old_name, req.new_name)
+    return {"status": "updated", "updated_count": count}
+
+
+@app.post("/api/scans/groups/delete")
+async def delete_scan_group(req: DeleteGroupRequest) -> Dict[str, Any]:
+    if not req.group_name or not req.group_name.strip():
+        raise HTTPException(400, "CONFIG_INVALID")
+    store = get_store()
+    ids = await asyncio.to_thread(store.list_scan_ids_by_group, req.group_name)
+    deleted_count = 0
+    for sid in ids:
+        if await _stop_and_delete_scan(sid, store):
+            deleted_count += 1
+    return {"status": "deleted", "deleted_count": deleted_count}
 
 
 @app.post("/api/scans/{scan_id}/cancel")
@@ -435,6 +517,7 @@ async def export_report(
     roles = [r["name"] for r in data["roles"]]
     lines = [
         f"# Hyena RBAC Report: {scan['target_name']}",
+        *([f"- **Group:** `{scan['group_name']}`"] if scan.get("group_name") else []),
         f"- **Target:** `{scan['base_url']}`",
         f"- **Scan ID:** `{scan['id']}` | **Status:** `{scan['status']}`",
         f"- **Stats:** {scan['stats']}",

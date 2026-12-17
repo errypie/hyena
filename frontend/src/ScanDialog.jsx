@@ -15,7 +15,7 @@ const options = [
 ];
 
 export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigYaml, exampleYaml, formState,
-  updateForm, launchError, launching, onStart }) {
+  updateForm, knownGroups = [], launchError, launching, onStart }) {
   function field(key, label, placeholder = '', Element = 'input') {
     return <label className="field">{label}
       <Element value={formState[key]} placeholder={placeholder} autoComplete="off" spellCheck={false}
@@ -37,6 +37,18 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
           <div className="form-grid">
             {field('baseUrl', 'Адрес стенда', 'https://staging.internal.local')}
             {field('targetName', 'Название проекта')}
+            <label className="field">Группа скана (опционально)
+              <input
+                list="hyena-dialog-groups"
+                value={formState.groupName || ''}
+                placeholder="Например: Kalita IFT"
+                autoComplete="off"
+                onChange={e => updateForm('groupName', e.target.value)}
+              />
+              <datalist id="hyena-dialog-groups">
+                {knownGroups.map(g => <option key={g.name} value={g.name} />)}
+              </datalist>
+            </label>
             {field('seedPaths', 'Стартовые пути через запятую')}
             {field('allowedHosts', 'Дополнительные хосты через запятую', 'api.staging.internal.local')}
           </div>
@@ -80,6 +92,18 @@ export default function ScanDialog({ tab, onTab, onClose, configYaml, setConfigY
           </div>
         </section>
       </> : <>
+        <label className="field">Группа скана (опционально)
+          <input
+            list="hyena-yaml-groups"
+            value={formState.groupName || ''}
+            placeholder="Например: Kalita IFT"
+            autoComplete="off"
+            onChange={e => updateForm('groupName', e.target.value)}
+          />
+          <datalist id="hyena-yaml-groups">
+            {knownGroups.map(g => <option key={g.name} value={g.name} />)}
+          </datalist>
+        </label>
         <textarea className="yaml" aria-label="Конфигурация YAML" value={configYaml} onChange={e => setConfigYaml(e.target.value)} spellCheck={false} />
       </>}
     </div>

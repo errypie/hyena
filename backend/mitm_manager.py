@@ -31,6 +31,10 @@ _SECRET_LOG_RE = re.compile(
     r"(?i)((?:cookie|authorization|token|secret|password|session|sid|jwt)[^=\n:]{0,20}[=:]\s*)([^\s;&\"',]+)"
 )
 _URL_QUERY_RE = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+")
+_MITMWEB_TOKEN_URL_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/?\?[^\s\"'<>]*?\btoken=([A-Za-z0-9._~-]+)",
+    re.IGNORECASE,
+)
 
 
 def _expand_user_path(raw: Optional[str]) -> str:
@@ -167,6 +171,7 @@ class MitmManager:
         self._settings = MitmSettings()
         self._pid: Optional[int] = None
         self._started_at: Optional[float] = None
+        self._web_token: Optional[str] = None
         self._browser_pid: Optional[int] = None
         self._mitm_proc: Optional[asyncio.subprocess.Process] = None
         self._browser_proc: Optional[asyncio.subprocess.Process] = None
@@ -358,6 +363,26 @@ class MitmManager:
         except OSError:
             return ""
 
+    def _extract_web_token_sync(self, log_path: Path) -> Optional[str]:
+        """Извлекает одноразовый токен веб-интерфейса mitmweb из его стартового лога."""
+        try:
+            if not log_path.is_file():
+                return None
+            # Стартовая строка 'Web server listening at http://127.0.0.1:8881/?token=...' пишется в начало лога
+            with open(log_path, "rb") as fh:
+                head = fh.read(32_768).decode("utf-8", errors="replace")
+            match = _MITMWEB_TOKEN_URL_RE.search(head)
+            if match:
+                return match.group(1)
+        except OSError:
+            pass
+        return None
+
+    def _build_web_url(self, web_port: int, token: Optional[str]) -> str:
+        if token:
+            return f"http://127.0.0.1:{web_port}/?token={token}"
+        return f"http://127.0.0.1:{web_port}/"
+
     @staticmethod
     def _is_port_listening_sync(host: str, port: int) -> bool:
         if port <= 0 or port > 65535:
@@ -409,6 +434,7 @@ class MitmManager:
             "web_port": self._settings.web_port,
             "listen_host": "127.0.0.1",
             "started_at": self._started_at or time.time(),
+            "web_token": self._web_token,
             "browser_pid": self._browser_pid,
             "settings": self._settings.model_dump(),
         }
@@ -451,6 +477,8 @@ class MitmManager:
             if pid > 0 and self._is_pid_alive_sync(pid):
                 self._pid = pid
                 self._started_at = float(parsed.get("started_at") or time.time())
+                tok = parsed.get("web_token")
+                self._web_token = str(tok).strip() if isinstance(tok, str) and tok.strip() else None
                 b_pid = parsed.get("browser_pid")
                 self._browser_pid = int(b_pid) if isinstance(b_pid, int) and b_pid > 0 else None
                 if isinstance(parsed.get("settings"), dict):
@@ -851,6 +879,7 @@ class MitmManager:
         if not alive and pid is not None:
             self._pid = None
             self._started_at = None
+            self._web_token = None
             self._remove_pid_file_sync()
         uptime_s = int(max(0.0, time.time() - self._started_at)) if (running and self._started_at) else 0
         return running, (pid if running else None), uptime_s
@@ -860,6 +889,12 @@ class MitmManager:
         ca_trusted = self._is_ca_trusted_sync(self._settings)
         browser_info = self._browser_status_sync(self._settings.browser.bin, self._settings.proxy_port)
         log_path = self._mitm_log_path(self._settings.proxy_port)
+        if running and not self._web_token:
+            detected = self._extract_web_token_sync(log_path)
+            if detected:
+                self._web_token = detected
+                self._write_pid_file_sync()
+        active_token = self._web_token if running else None
         return {
             "mitmweb": {
                 "running": running,
@@ -868,7 +903,8 @@ class MitmManager:
                 "web_port": self._settings.web_port,
                 "listen_host": "127.0.0.1",
                 "uptime_s": uptime_s,
-                "web_url": f"http://127.0.0.1:{self._settings.web_port}",
+                "web_token_present": bool(active_token),
+                "web_url": self._build_web_url(self._settings.web_port, active_token),
                 "role": self._settings.role,
                 "forward_hosts": list(self._settings.forward_hosts),
                 "ssl_insecure": self._settings.ssl_insecure,
@@ -1065,6 +1101,24 @@ class MitmManager:
                 self._settings = settings
                 self._pid = proc.pid
                 self._started_at = time.time()
+                self._web_token = None
+                # Дождёмся сброса буфера stdout mitmweb со строкой '?token=...' (обычно <100 мс)
+                tok_deadline = time.monotonic() + 1.2
+                while time.monotonic() < tok_deadline:
+                    tok = await asyncio.to_thread(self._extract_web_token_sync, log_path)
+                    if tok:
+                        self._web_token = tok
+                        break
+                    if not await asyncio.to_thread(
+                        self._is_port_listening_sync, "127.0.0.1", settings.web_port
+                    ):
+                        await asyncio.sleep(0.08)
+                        continue
+                    await asyncio.sleep(0.08)
+                    tok = await asyncio.to_thread(self._extract_web_token_sync, log_path)
+                    if tok:
+                        self._web_token = tok
+                    break
                 await asyncio.to_thread(self._write_pid_file_sync)
 
             if req.launch_browser:
@@ -1151,6 +1205,7 @@ class MitmManager:
 
             self._pid = None
             self._started_at = None
+            self._web_token = None
             await asyncio.to_thread(self._remove_pid_file_sync)
 
             if stop_browser:

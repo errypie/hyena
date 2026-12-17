@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Dialog, Empty, Icon, NewScanButton, Progress, ScanStatus, Search, when } from './ui';
-import { Guide } from './Workspace';
-import { isActive, readJson } from './requests';
+import { GroupAssignDialog, Guide } from './Workspace';
+import { deleteScanById, isActive, readJson } from './requests';
 
 const VERDICT_META = {
   VULNERABLE_BFLA: { label: 'Права администратора · BFLA', cls: 'pill-danger' },
@@ -135,14 +135,46 @@ function CancelButton({ scan, onRefresh }) {
 }
 
 export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode, setFilterMode, searchText, setSearchText,
-  onSelect, onNew }) {
+  onSelect, onNew, knownGroups = [], onMetaChanged, onDeleted }) {
   const [guide, setGuide] = useState(false);
+  const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteErr, setDeleteErr] = useState('');
+
+  async function handleDeleteCurrent() {
+    if (!window.confirm(`Удалить скан «${scan.target_name}» безвозвратно?`)) return;
+    setDeleting(true);
+    setDeleteErr('');
+    try {
+      await deleteScanById(scan.id);
+      onDeleted?.(scan.id);
+    } catch (e) {
+      setDeleteErr(e.message || 'Не удалось удалить скан');
+      setDeleting(false);
+    }
+  }
+
   return <>
     <header className="page-head project-head">
       <h1>{scan.target_name}</h1>
-      <p className="target-meta"><ScanStatus scan={scan} /><span>{scan.base_url}</span><time>{when(scan.created_at)}</time></p>
+      <p className="target-meta">
+        <ScanStatus scan={scan} />
+        <button
+          type="button"
+          className={'btn small ' + (scan.group_name ? 'pill-info' : 'muted')}
+          style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
+          onClick={() => setGroupDialogOpen(true)}
+          title="Назначить или переименовать группу скана"
+        >
+          <Icon name="folder" size={14} />
+          {scan.group_name || '+ В группу'}
+        </button>
+        <span>{scan.base_url}</span>
+        <time>{when(scan.created_at)}</time>
+      </p>
       <NewScanButton onClick={onNew} />
     </header>
+    {deleteErr && <p className="danger" role="alert" style={{ marginBottom: 12 }}>{deleteErr}</p>}
     {scan.status !== 'completed' && <section className="card run-status">
       {isActive(scan) && <>
         <div className="split"><span>{scan.phase} · {scan.progress}%</span><CancelButton scan={scan} onRefresh={onRefresh} /></div>
@@ -157,14 +189,25 @@ export function Matrix({ scan, onRefresh, stats, roles, filteredRows, filterMode
       <div className="inline"><h2>Карта API</h2>
         <button className="icon-btn" onClick={() => setGuide(true)} aria-label="Как читать карту"><Icon name="help" size={18} /></button>
       </div>
-      <div className="inline">
+      <div className="inline" style={{ flexWrap: 'wrap' }}>
         {!isActive(scan) && <button className="icon-btn" onClick={onRefresh} aria-label="Обновить карту"><Icon name="refresh" size={16} /></button>}
         {['markdown', 'json'].map(format => <a key={format} className="btn small" href={'/api/scans/' + scan.id + '/export?format=' + format} target="_blank" rel="noreferrer">
           <Icon name="download" size={16} />{format === 'json' ? 'JSON' : 'Markdown'}
         </a>)}
+        <button type="button" className="btn small danger" disabled={deleting} onClick={handleDeleteCurrent}>
+          <Icon name="trash" size={15} />{deleting ? 'Удаление…' : 'Удалить скан'}
+        </button>
       </div>
     </div>
     {guide && <Dialog title="Как читать карту" onClose={() => setGuide(false)}><div className="dialog-content"><Guide /></div></Dialog>}
+    {groupDialogOpen && (
+      <GroupAssignDialog
+        scan={scan}
+        knownGroups={knownGroups}
+        onClose={() => setGroupDialogOpen(false)}
+        onSaved={() => { onRefresh(); onMetaChanged?.(); }}
+      />
+    )}
     <div className="toolbar">
       <div className="chips" role="group" aria-label="Фильтр по оценке">
         {[
