@@ -19,7 +19,14 @@ from .collector import LiveTrafficCollector
 from .config import AppConfig, LLMConfig, RoleConfig, TargetConfig, TLSConfig, load_config_from_yaml_str
 from .har_importer import parse_har_data
 from .llm_agents import LLMAgentSuite, probe_all_llm_services
-from .mitm_manager import MitmManager, MitmManagerError, MitmStartRequest, MitmStopRequest
+from .mitm_manager import (
+    MitmCaRequest,
+    MitmManager,
+    MitmManagerError,
+    MitmSettings,
+    MitmStartRequest,
+    MitmStopRequest,
+)
 from .rbac_engine import run_scan_pipeline
 from .storage import Storage
 
@@ -28,7 +35,7 @@ FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 storage: Optional[Storage] = None
 live_collector = LiveTrafficCollector()
-mitm_manager = MitmManager(live_collector)
+mitm_manager = MitmManager(live_collector, settings_file=BASE_DIR / "data" / "mitm_settings.json")
 _running_tasks: Dict[str, asyncio.Task] = {}
 _stopping: Dict[str, str] = {}
 # Retry only the terminal status write, never the work itself.
@@ -297,6 +304,11 @@ async def mitm_status() -> Dict[str, Any]:
     return await mitm_manager.status()
 
 
+@app.post("/api/mitm/settings")
+async def mitm_save_settings(req: MitmSettings) -> Dict[str, Any]:
+    return await mitm_manager.save_settings(req)
+
+
 @app.post("/api/mitm/start")
 async def mitm_start(req: MitmStartRequest = MitmStartRequest()) -> Dict[str, Any]:
     return await mitm_manager.start(req)
@@ -308,13 +320,13 @@ async def mitm_stop(req: MitmStopRequest = MitmStopRequest()) -> Dict[str, Any]:
 
 
 @app.post("/api/mitm/trust-ca")
-async def mitm_trust_ca() -> Dict[str, Any]:
-    return await mitm_manager.trust_ca()
+async def mitm_trust_ca(req: Optional[MitmCaRequest] = None) -> Dict[str, Any]:
+    return await mitm_manager.trust_ca(req)
 
 
 @app.post("/api/mitm/untrust-ca")
-async def mitm_untrust_ca() -> Dict[str, Any]:
-    return await mitm_manager.untrust_ca()
+async def mitm_untrust_ca(req: Optional[MitmCaRequest] = None) -> Dict[str, Any]:
+    return await mitm_manager.untrust_ca(req)
 
 
 @app.post("/api/collector/start-scan")

@@ -264,10 +264,12 @@ class MitmManagerAndApiTests(unittest.TestCase):
         )
 
         self.pid_file = self.tmp_dir / "hyena-mitm.pid"
+        self.settings_file = self.tmp_dir / "mitm_settings.json"
         self.manager = MitmManager(
             self.collector,
             pid_file=self.pid_file,
             log_dir=self.tmp_dir,
+            settings_file=self.settings_file,
             nssdb_dir=self.nssdb_dir,
             ca_cert_path=self.ca_cert,
             certutil_bin=str(self.fake_certutil),
@@ -475,3 +477,59 @@ class MitmManagerAndApiTests(unittest.TestCase):
         self.assertIn("https://kalita-ift.delta.sbrf.ru/", recorded["args"])
         for arg in recorded["args"]:
             self.assertNotIn("ignore-certificate-errors", arg)
+
+    def test_custom_user_paths_save_inspect_and_persist(self):
+        # Создадим отдельную директорию проекта с venv/bin/mitmweb, кастомный CA и кастомную nssdb
+        custom_proj = self.tmp_dir / "my-mitm-folder"
+        custom_bin_dir = custom_proj / "venv" / "bin"
+        custom_bin_dir.mkdir(parents=True)
+        custom_mitmweb = custom_bin_dir / "mitmweb"
+        custom_mitmweb.write_text(self.fake_mitmweb.read_text(encoding="utf-8"), encoding="utf-8")
+        custom_mitmweb.chmod(0o755)
+
+        custom_ca = self.tmp_dir / "custom-ca" / "my-ca.pem"
+        custom_ca.parent.mkdir(parents=True)
+        custom_ca.write_text("-----BEGIN CERTIFICATE-----\nCUSTOM\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        custom_nss = self.tmp_dir / "custom-nssdb"
+
+        p_port, w_port = _free_ports(2)
+        save_res = self.client.post(
+            "/api/mitm/settings",
+            json={
+                "proxy_port": p_port,
+                "web_port": w_port,
+                # Передаём папку проекта — менеджер сам должен найти venv/bin/mitmweb внутри неё!
+                "mitmweb_bin": str(custom_proj),
+                "ca_cert_path": str(custom_ca),
+                "nssdb_dir": str(custom_nss),
+                "certutil_bin": str(self.fake_certutil),
+                "browser": {
+                    "bin": str(self.fake_browser),
+                    "password_store": "basic",
+                    "user_data_dir": str(self.tmp_dir / "custom-profile"),
+                },
+            },
+        )
+        self.assertEqual(save_res.status_code, 200, save_res.text)
+        st = save_res.json()
+        self.assertTrue(self.settings_file.is_file())
+        self.assertEqual(st["paths_check"]["mitmweb_bin"]["resolved"], str(custom_mitmweb))
+        self.assertTrue(st["paths_check"]["mitmweb_bin"]["exists"])
+        self.assertTrue(st["paths_check"]["ca_cert_path"]["exists"])
+
+        # Проверяем trust-ca по кастомным путям
+        t_res = self.client.post("/api/mitm/trust-ca")
+        self.assertEqual(t_res.status_code, 200)
+        self.assertTrue((custom_nss / "trusted.txt").is_file())
+
+        # Новый экземпляр менеджера подхватывает сохранённые пути из settings_file
+        reloaded = MitmManager(
+            self.collector,
+            pid_file=self.pid_file,
+            log_dir=self.tmp_dir,
+            settings_file=self.settings_file,
+        )
+        with patch.object(api, "mitm_manager", reloaded):
+            reloaded_st = self.client.get("/api/mitm/status").json()
+            self.assertEqual(reloaded_st["settings"]["mitmweb_bin"], str(custom_proj))
+            self.assertTrue(reloaded_st["ca_trusted"])

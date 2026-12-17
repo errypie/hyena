@@ -27,6 +27,16 @@ async function callMitmApi(url, options, fallback) {
   return data;
 }
 
+function PathHint({ info, pendingLabel }) {
+  if (!info?.resolved) return null;
+  return (
+    <span className={'meta mono ' + (info.exists ? 'ok' : 'warn')}>
+      {info.exists ? '✓ Найден: ' : `✕ ${pendingLabel || 'Не найден'}: `}
+      {info.resolved}
+    </span>
+  );
+}
+
 export function Collector({ onStarted }) {
   const [mitmStatus, setMitmStatus] = useState(null);
   const [hydrated, setHydrated] = useState(false);
@@ -38,10 +48,23 @@ export function Collector({ onStarted }) {
   const [sslInsecure, setSslInsecure] = useState(true);
   const [openUrl, setOpenUrl] = useState('https://kalita-ift.delta.sbrf.ru/');
 
+  // Пользовательские пути (сохраняются на бэкенде в data/mitm_settings.json)
+  const [mitmwebBin, setMitmwebBin] = useState('');
+  const [addonPath, setAddonPath] = useState('');
+  const [browserBin, setBrowserBin] = useState('/usr/bin/sberbrowser-browser');
+  const [passwordStore, setPasswordStore] = useState('basic');
+  const [userDataDir, setUserDataDir] = useState('');
+  const [confdir, setConfdir] = useState('');
+  const [caCertPath, setCaCertPath] = useState('');
+  const [nssdbDir, setNssdbDir] = useState('');
+  const [certutilBin, setCertutilBin] = useState('');
+  const [hyenaUrl, setHyenaUrl] = useState('http://127.0.0.1:8000');
+
   const [targetName, setTargetName] = useState('Kalita IFT — MITM');
   const [fuzzingEnabled, setFuzzingEnabled] = useState(true);
   const [checkIdor, setCheckIdor] = useState(true);
   const [stopBrowserToo, setStopBrowserToo] = useState(false);
+  const [restoreLastSession, setRestoreLastSession] = useState(true);
 
   const [busyAction, setBusyAction] = useState('');
   const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
@@ -49,25 +72,47 @@ export function Collector({ onStarted }) {
   const [errorState, setErrorState] = useState(null);
   const [startingScan, setStartingScan] = useState(false);
 
+  function applySavedSettings(st) {
+    if (!st) return;
+    if (st.proxy_port) setProxyPort(String(st.proxy_port));
+    if (st.web_port) setWebPort(String(st.web_port));
+    if (Array.isArray(st.forward_hosts)) setForwardHosts(st.forward_hosts.join(', '));
+    if (st.role) setRole(st.role);
+    if (typeof st.ssl_insecure === 'boolean') setSslInsecure(st.ssl_insecure);
+    if (st.hyena_url) setHyenaUrl(st.hyena_url);
+
+    setMitmwebBin(st.mitmweb_bin || '');
+    setAddonPath(st.addon_path || '');
+    setConfdir(st.confdir || '');
+    setCaCertPath(st.ca_cert_path || '');
+    setNssdbDir(st.nssdb_dir || '');
+    setCertutilBin(st.certutil_bin || '');
+
+    if (st.browser) {
+      if (st.browser.bin) setBrowserBin(st.browser.bin);
+      if (st.browser.password_store) setPasswordStore(st.browser.password_store);
+      if (typeof st.browser.restore_last_session === 'boolean') {
+        setRestoreLastSession(st.browser.restore_last_session);
+      }
+      if (st.browser.open_url !== undefined && st.browser.open_url !== null) {
+        setOpenUrl(st.browser.open_url);
+      }
+      setUserDataDir(st.browser.user_data_dir || '');
+    }
+  }
+
   async function loadStatus() {
     try {
       const res = await fetch('/api/mitm/status');
       if (!res.ok) return;
       const data = await res.json();
       setMitmStatus(data);
-      if (!hydrated && data?.mitmweb?.running) {
-        setProxyPort(String(data.mitmweb.proxy_port || 8880));
-        setWebPort(String(data.mitmweb.web_port || 8881));
-        if (Array.isArray(data.mitmweb.forward_hosts)) {
-          setForwardHosts(data.mitmweb.forward_hosts.join(', '));
-        }
-        if (data.mitmweb.role) setRole(data.mitmweb.role);
-        if (typeof data.mitmweb.ssl_insecure === 'boolean') setSslInsecure(data.mitmweb.ssl_insecure);
-        if (data.mitmweb.open_url) setOpenUrl(data.mitmweb.open_url);
+      if (!hydrated && data?.settings) {
+        applySavedSettings(data.settings);
         setHydrated(true);
       }
     } catch {
-      // Фоновый опрос не должен затирать экран при кратковременной ошибке сети.
+      // Игнорируем кратковременные сетевые сбои при фоновом опросе.
     }
   }
 
@@ -75,7 +120,7 @@ export function Collector({ onStarted }) {
     loadStatus();
     const timer = setInterval(loadStatus, 2500);
     return () => clearInterval(timer);
-  }, []);
+  }, [hydrated]);
 
   function buildSettingsPayload(extra = {}) {
     const hosts = forwardHosts
@@ -89,13 +134,29 @@ export function Collector({ onStarted }) {
       ssl_insecure: Boolean(sslInsecure),
       forward_hosts: hosts,
       role: role.trim() || 'admin',
+      hyena_url: hyenaUrl.trim() || 'http://127.0.0.1:8000',
+      mitmweb_bin: mitmwebBin.trim() || null,
+      addon_path: addonPath.trim() || null,
+      confdir: confdir.trim() || null,
+      ca_cert_path: caCertPath.trim() || null,
+      nssdb_dir: nssdbDir.trim() || null,
+      certutil_bin: certutilBin.trim() || null,
       browser: {
-        bin: '/usr/bin/sberbrowser-browser',
-        password_store: 'basic',
-        restore_last_session: true,
+        bin: browserBin.trim() || '/usr/bin/sberbrowser-browser',
+        password_store: passwordStore.trim() || 'basic',
+        restore_last_session: Boolean(restoreLastSession),
         open_url: openUrl.trim() || null,
+        user_data_dir: userDataDir.trim() || null,
       },
       ...extra,
+    };
+  }
+
+  function buildCaPayload() {
+    return {
+      ca_cert_path: caCertPath.trim() || null,
+      nssdb_dir: nssdbDir.trim() || null,
+      certutil_bin: certutilBin.trim() || null,
     };
   }
 
@@ -109,6 +170,28 @@ export function Collector({ onStarted }) {
       text: err?.message || fallback,
       logTail: err?.logTail || '',
     });
+  }
+
+  async function handleSavePaths() {
+    resetFeedback();
+    setBusyAction('save');
+    try {
+      const data = await callMitmApi(
+        '/api/mitm/settings',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildSettingsPayload()),
+        },
+        'Не удалось сохранить пути и настройки'
+      );
+      setMitmStatus(data);
+      setMessage('Пути и настройки сохранены (data/mitm_settings.json) и проверены.');
+    } catch (e) {
+      recordError(e, 'Ошибка сохранения настроек');
+    } finally {
+      setBusyAction('');
+    }
   }
 
   async function handleStartProxy() {
@@ -159,9 +242,17 @@ export function Collector({ onStarted }) {
     resetFeedback();
     setBusyAction('trust');
     try {
-      await callMitmApi('/api/mitm/trust-ca', { method: 'POST' }, 'Не удалось установить доверие CA');
+      await callMitmApi(
+        '/api/mitm/trust-ca',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildCaPayload()),
+        },
+        'Не удалось установить доверие CA'
+      );
       await loadStatus();
-      setMessage('Сертификат mitmproxy добавлен в доверенные (~/.pki/nssdb).');
+      setMessage('Сертификат mitmproxy добавлен в доверенные хранилища браузера.');
     } catch (e) {
       recordError(e, 'Ошибка установки доверия CA');
     } finally {
@@ -173,9 +264,17 @@ export function Collector({ onStarted }) {
     resetFeedback();
     setBusyAction('untrust');
     try {
-      await callMitmApi('/api/mitm/untrust-ca', { method: 'POST' }, 'Не удалось отозвать доверие CA');
+      await callMitmApi(
+        '/api/mitm/untrust-ca',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildCaPayload()),
+        },
+        'Не удалось отозвать доверие CA'
+      );
       await loadStatus();
-      setMessage('Доверие сертификату mitmproxy отозвано из ~/.pki/nssdb.');
+      setMessage('Доверие сертификату mitmproxy отозвано.');
     } catch (e) {
       recordError(e, 'Ошибка отзыва доверия CA');
     } finally {
@@ -200,11 +299,11 @@ export function Collector({ onStarted }) {
             })
           ),
         },
-        'Не удалось запустить Сбербраузер через прокси'
+        'Не удалось запустить браузер через прокси'
       );
       setMitmStatus(data);
       setMessage(
-        `Сбербраузер запущен через 127.0.0.1:${data.mitmweb?.proxy_port}` +
+        `Браузер запущен через 127.0.0.1:${data.mitmweb?.proxy_port}` +
           (data.browser?.pid ? ` (PID ${data.browser.pid}).` : '.')
       );
     } catch (e) {
@@ -229,11 +328,17 @@ export function Collector({ onStarted }) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)[0];
-      const fallbackUrl = openUrl.trim().startsWith('http')
-        ? new URL(openUrl.trim()).origin
-        : firstHost
-        ? `https://${firstHost}`
-        : '';
+      let fallbackUrl = '';
+      if (openUrl.trim().startsWith('http')) {
+        try {
+          fallbackUrl = new URL(openUrl.trim()).origin;
+        } catch {
+          fallbackUrl = '';
+        }
+      }
+      if (!fallbackUrl && firstHost) {
+        fallbackUrl = `https://${firstHost}`;
+      }
       const baseUrl = buf?.inferred_base_url || fallbackUrl;
 
       const res = await fetch('/api/collector/start-scan', {
@@ -260,6 +365,7 @@ export function Collector({ onStarted }) {
   const mw = mitmStatus?.mitmweb;
   const br = mitmStatus?.browser;
   const caTrusted = Boolean(mitmStatus?.ca_trusted);
+  const pathsCheck = mitmStatus?.paths_check || {};
   const buffer = mitmStatus?.buffer;
   const roleEntries = Object.entries(buffer?.roles || {});
   const activeWebPort = mw?.web_port || Number(webPort) || 8881;
@@ -269,7 +375,7 @@ export function Collector({ onStarted }) {
     <header className="page-head">
       <div>
         <h1>Сбор трафика</h1>
-        <p>Управление локальным forward-MITM (mitmweb и Сбербраузер) для сбора карты API и сессий SSO</p>
+        <p>Управление локальным forward-MITM (mitmweb и браузер) для сбора карты API и сессий SSO</p>
       </div>
       {buffer?.unique_endpoints > 0 && (
         <button className="btn primary" disabled={startingScan} onClick={handleStartFromBuffer}>
@@ -349,6 +455,129 @@ export function Collector({ onStarted }) {
           </label>
         </div>
 
+        <div className="stack" style={{ gap: 12, paddingTop: 6, borderTop: '1px solid var(--line)' }}>
+          <div className="split" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <strong style={{ fontSize: 14 }}>Пути к бинарникам, сертификатам и профилю (поддерживаются ~ и $HOME)</strong>
+            <button
+              className="btn small"
+              disabled={Boolean(busyAction)}
+              onClick={handleSavePaths}
+            >
+              {busyAction === 'save' ? 'Проверка…' : 'Сохранить и проверить пути'}
+            </button>
+          </div>
+
+          <div className="form-grid">
+            <label className="field">Путь к mitmweb (бинарник или папка проекта/venv)
+              <input
+                value={mitmwebBin}
+                onChange={(e) => setMitmwebBin(e.target.value)}
+                placeholder="~/mitm/venv/bin/mitmweb (пусто — автопоиск)"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.mitmweb_bin} />
+            </label>
+
+            <label className="field">Путь к браузеру (browser.bin)
+              <input
+                value={browserBin}
+                onChange={(e) => setBrowserBin(e.target.value)}
+                placeholder="/usr/bin/sberbrowser-browser"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.browser_bin} />
+            </label>
+
+            <label className="field">Путь к аддону-мосту (addon_path)
+              <input
+                value={addonPath}
+                onChange={(e) => setAddonPath(e.target.value)}
+                placeholder="Пусто — встроенный mitm_addon/hyena_forward_bridge.py"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.addon_path} />
+            </label>
+
+            <label className="field">Сертификат CA mitmproxy (ca_cert_path)
+              <input
+                value={caCertPath}
+                onChange={(e) => setCaCertPath(e.target.value)}
+                placeholder="~/.mitmproxy/mitmproxy-ca-cert.pem"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.ca_cert_path} pendingLabel="Создастся при первом старте mitmweb" />
+            </label>
+
+            <label className="field">Хранилище сертификатов браузера NSS (nssdb_dir)
+              <input
+                value={nssdbDir}
+                onChange={(e) => setNssdbDir(e.target.value)}
+                placeholder="~/.pki/nssdb"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.nssdb_dir} pendingLabel="Будет инициализировано" />
+            </label>
+
+            <label className="field">Утилита certutil (certutil_bin)
+              <input
+                value={certutilBin}
+                onChange={(e) => setCertutilBin(e.target.value)}
+                placeholder="certutil (из PATH или полный путь)"
+                spellCheck={false}
+                className="mono"
+              />
+              <PathHint info={pathsCheck.certutil_bin} />
+            </label>
+          </div>
+
+          <details>
+            <summary className="meta">Дополнительные параметры (каталог confdir mitmproxy, профиль браузера, порт Hyena)</summary>
+            <div className="form-grid" style={{ marginTop: 10 }}>
+              <label className="field">Каталог confdir для mitmweb (--set confdir=...)
+                <input
+                  value={confdir}
+                  onChange={(e) => setConfdir(e.target.value)}
+                  placeholder="Пусто — стандартный ~/.mitmproxy"
+                  spellCheck={false}
+                  className="mono"
+                />
+              </label>
+              <label className="field">Профиль браузера (--user-data-dir, опционально)
+                <input
+                  value={userDataDir}
+                  onChange={(e) => setUserDataDir(e.target.value)}
+                  placeholder="Пусто — основной профиль пользователя (~/.config/sberbrowser)"
+                  spellCheck={false}
+                  className="mono"
+                />
+              </label>
+              <label className="field">Хранилище паролей браузера (--password-store)
+                <input
+                  value={passwordStore}
+                  onChange={(e) => setPasswordStore(e.target.value)}
+                  placeholder="basic"
+                  spellCheck={false}
+                  className="mono"
+                />
+              </label>
+              <label className="field">Локальный URL коллектора Hyena (HYENA_URL)
+                <input
+                  value={hyenaUrl}
+                  onChange={(e) => setHyenaUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8000"
+                  spellCheck={false}
+                  className="mono"
+                />
+              </label>
+            </div>
+          </details>
+        </div>
+
         <div className="split" style={{ flexWrap: 'wrap', gap: 14 }}>
           <label className="check">
             <input
@@ -361,10 +590,18 @@ export function Collector({ onStarted }) {
           <label className="check">
             <input
               type="checkbox"
+              checked={restoreLastSession}
+              onChange={(e) => setRestoreLastSession(e.target.checked)}
+            />
+            Восстанавливать вкладки (--restore-last-session)
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
               checked={stopBrowserToo}
               onChange={(e) => setStopBrowserToo(e.target.checked)}
             />
-            При остановке прокси закрывать и Сбербраузер
+            При остановке прокси закрывать и браузер
           </label>
         </div>
 
@@ -428,7 +665,7 @@ export function Collector({ onStarted }) {
           <dt>Браузер</dt>
           <dd className="mono">
             {br?.running_via_proxy
-              ? `Сбербраузер через прокси · PID ${br.pid}`
+              ? `Через прокси · PID ${br.pid}`
               : br?.session_running
               ? 'Запущен обычный сеанс без прокси (требуется перезапуск через кнопку выше)'
               : 'Не запущен'}
@@ -445,9 +682,7 @@ export function Collector({ onStarted }) {
         {errorState && (
           <div role="alert">
             <p className="danger">{errorState.text}</p>
-            {errorState.logTail && (
-              <pre>{errorState.logTail}</pre>
-            )}
+            {errorState.logTail && <pre>{errorState.logTail}</pre>}
           </div>
         )}
       </section>
@@ -491,7 +726,7 @@ export function Collector({ onStarted }) {
         {!buffer || buffer.unique_endpoints === 0 ? (
           <Empty icon="code" title="Буфер пока пуст">
             <p>
-              Нажмите «Запустить прокси», затем «Запустить браузер через прокси» и откройте разделы целевого стенда.
+              Укажите свои пути при необходимости, нажмите «Запустить прокси», затем «Запустить браузер через прокси» и откройте разделы стенда.
             </p>
           </Empty>
         ) : (
@@ -535,8 +770,7 @@ export function Collector({ onStarted }) {
           <p className="meta">
             Сбербраузер делегирует запуск нового окна уже открытому процессу, поэтому для применения{' '}
             <code>--proxy-server=http://127.0.0.1:{proxyPort || 8880}</code> текущий сеанс мягко завершается и
-            запускается заново с <code>--restore-last-session</code> и доверенным сертификатом из{' '}
-            <code>~/.pki/nssdb</code>.
+            запускается заново.
           </p>
           <div className="actions" style={{ justifyContent: 'flex-end' }}>
             <button className="btn" onClick={() => setConfirmRestartOpen(false)}>Отмена</button>
